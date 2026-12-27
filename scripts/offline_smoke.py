@@ -53,14 +53,18 @@ def stage(name, content):
     assert shell("sha256sum", target).split()[0] == hashlib.sha256(content).hexdigest()
     shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
           "-d", "file://" + target)
+    mime = "image/png" if name.endswith(".png") else "application/pdf"
     for _ in range(60):
-        if name in shell("content", "query", "--uri", "content://media/external/file",
-                         "--projection", "_display_name"):
+        listing = shell("content", "query", "--uri", "content://media/external/file",
+                        "--projection", "_display_name:mime_type:relative_path")
+        if any(all(field in line for field in ("_display_name=" + name, "mime_type=" + mime,
+                                               "relative_path=Download/"))
+               for line in listing.splitlines()):
             break
         time.sleep(.5)
     else:
         raise TimeoutError("MediaStore indexing")
-    print("Indexed", name, flush=True)
+    print("Indexed in Downloads", name, mime, flush=True)
 
 
 def add(course, previous, name, content):
@@ -73,11 +77,31 @@ def add(course, previous, name, content):
         state.update(visible=len(documents), matching=len(matches),
                      recent=any(n["text"] == "Recent" for n in documents),
                      titles=sum(n.get("resource-id", "").endswith(":id/title") for n in documents))
-        return next((n for n in matches if n["enabled"] == "true"), None)
+        target = next((n for n in matches if n["enabled"] == "true"), None)
+        if target:
+            state.update(title=target.get("resource-id", "").endswith(":id/title"),
+                         text=stem in target["text"], description=stem in target["content-desc"])
+            return target
+        # Recent can omit a document even after MediaStore indexes it.
+        if state["recent"] and not matches and not state.get("drawer") and state["titles"]:
+            return next((n for n in documents if n["content-desc"] in
+                         ("Show roots", "Show navigation drawer", "Open navigation drawer")
+                         and n["enabled"] == "true"), None)
 
     state = {}
     try:
-        tap(ui.wait_for("indexed picker document", locate))
+        node = ui.wait_for("indexed picker document", locate)
+        if not state["matching"]:
+            print("Recent missing fixture", state, flush=True)
+            state["drawer"] = True
+            tap(node)
+            tap(ui.wait_for("Downloads root", lambda ns: next(
+                (n for n in ns if "documentsui" in n["package"] and n["text"] == "Downloads"
+                 and n["enabled"] == "true"), None)))
+            node = ui.wait_for("Downloads document", locate)
+        assert state["matching"] and (state["text"] or state["description"])
+        print("Picker match", state, flush=True)
+        tap(node)
     except TimeoutError:
         print("Picker diagnostics", state, flush=True)
         raise

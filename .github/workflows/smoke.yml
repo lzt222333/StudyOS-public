@@ -1,0 +1,23 @@
+name: Manual source smoke
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check Python and Android XML
+        run: |
+          python3 -m compileall -q studyos scripts tests
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+          files = list(Path("android/app/src").rglob("*.xml"))
+          assert files
+          for path in files:
+              ElementTree.parse(path)
+          PY

@@ -1,0 +1,307 @@
+"""Conversation v1 的持久化、幂等、图片、上下文和迁移测试。"""
+
+import base64
+import io
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+from PIL import Image
+from sqlalchemy import inspect, select
+
+from scripts.migrate_conversations import NEW_TABLES, migrate, table_counts
+from studyos.ai.fake_provider import FakeAIProvider
+from studyos.ai.provider import AITimeoutError
+from studyos.ai.types import ConversationInsightCandidate, ConversationTurnResult
+from studyos.api.app import create_app
+from studyos.api.application import StudyOSCapabilities
+from studyos.database.base import Base
+from studyos.database.models import (
+    Conversation, ConversationInsight, ConversationMessage,
+    ConversationMessageAttachment, Course, KnowledgePoint,
+)
+from studyos.database.session import create_session_factory, create_sqlite_engine
+from studyos.services.conversation_service import ConversationService
+from studyos.services.course_service import CourseService
+from studyos.services.knowledge_point_service import KnowledgePointService
+from studyos.services.memory_service import MemoryService
+from studyos.services.problem_service import ProblemService
+from studyos.services.problem_attachment_service import ProblemAttachmentService
+from studyos.storage.attachment_storage import AttachmentStorage
+
+
+TOKEN = "conversation-test-token-with-32-characters"
+HEADERS = {"Authorization": f"Bearer {TOKEN}"}
+
+
+def setup(session_factory, tmp_path, *, provider=None):
+    fake = provider or FakeAIProvider(structured=ConversationTurnResult(
+        answer="电流源置零时开路。"))
+    storage = AttachmentStorage(tmp_path / "attachments")
+    capabilities = StudyOSCapabilities(session_factory, ProblemAttachmentService(
+        session_factory, storage=storage))
+    client = TestClient(create_app(session_factory=session_factory, provider=fake,
+                                   token=TOKEN, capabilities=capabilities))
+    return client, fake, capabilities.conversations
+
+
+def send(client, text, *, client_message_id=None, **extra):
+    return client.post("/api/v1/conversations/turns", headers=HEADERS,
+                       json={"text": text, "client_message_id": client_message_id or uuid4().hex,
+                             **extra})
+
+
+def picture():
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), "white").save(buffer, format="PNG")
+    return {"filename": "board.png", "content_type": "image/png",
+            "data_base64": base64.b64encode(buffer.getvalue()).decode()}
+
+
+def test_first_turn_persists_and_retry_does_not_duplicate(session_factory, tmp_path):
+    course = CourseService(session_factory).create_course("电路基础")
+    KnowledgePointService(session_factory).create_knowledge_point(course.id, "电流源置零")
+    client, fake, _ = setup(session_factory, tmp_path)
+    assert client.get("/api/v1/conversations").status_code == 401
+    assert client.get("/api/v1/conversations", headers=HEADERS).json() == []
+    key = uuid4().hex
+    first = send(client, "电流源置零为什么是开路？", client_message_id=key).json()
+    second = send(client, "电流源置零为什么是开路？", client_message_id=key).json()
+    assert first["conversation_id"] == second["conversation_id"]
+    assert first["assistant_message_id"] == second["assistant_message_id"]
+    assert first["course_id"] == course.id
+    assert len(fake.requests) == 1
+    page = client.get(f'/api/v1/conversations/{first["conversation_id"]}/messages', headers=HEADERS).json()
+    assert [item["role"] for item in page["messages"]] == ["user", "assistant"]
+    assert client.get("/api/v1/conversations?query=电流源", headers=HEADERS).json()
+    changed = client.patch(f'/api/v1/conversations/{first["conversation_id"]}/course',
+                           headers=HEADERS, json={"course_id": None}).json()
+    assert changed["course_id"] is None
+    assert client.get("/api/v1/conversations?query=开路", headers=HEADERS).json()
+
+
+def test_provider_failure_keeps_user_message_and_retry(session_factory, tmp_path):
+    fake = FakeAIProvider(structured=ConversationTurnResult(answer="已回答"), error="timeout")
+    client, _, service = setup(session_factory, tmp_path, provider=fake)
+    key = uuid4().hex
+    failed = send(client, "为什么？", client_message_id=key)
+    assert failed.status_code == 503
+    found = service.list()
+    assert len(found) == 1
+    page, _ = service.messages(found[0].id)
+    assert [item.role for item in page] == ["user"]
+    fake.error = None
+    retry = send(client, "为什么？", client_message_id=key,
+                 conversation_id=found[0].id).json()
+    assert retry["message"] == "已回答"
+    assert len(service.messages(found[0].id)[0]) == 2
+
+
+def test_image_history_active_visual_and_stop(session_factory, tmp_path):
+    client, fake, service = setup(session_factory, tmp_path)
+    first = send(client, "老师这里为什么这样写？", images=[picture()]).json()
+    conversation_id = first["conversation_id"]
+    assert first["active_visual_message_id"] == first["user_message_id"]
+    assert len(fake.requests[-1].context.images) == 1
+    page = client.get(f"/api/v1/conversations/{conversation_id}/messages", headers=HEADERS).json()
+    attachment = page["messages"][0]["attachments"][0]
+    assert client.get(attachment["url"]).status_code == 401
+    assert client.get(attachment["url"], headers=HEADERS).content.startswith(b"\x89PNG")
+    assert client.get(attachment["thumbnail_url"], headers=HEADERS).content.startswith(b"\xff\xd8")
+    send(client, "还是没懂", conversation_id=conversation_id)
+    assert len(fake.requests[-1].context.images) == 1
+    client.post(f"/api/v1/conversations/{conversation_id}/visual/stop", headers=HEADERS)
+    send(client, "现在呢", conversation_id=conversation_id)
+    assert len(fake.requests[-1].context.images) == 0
+    assert len(service.messages(conversation_id)[0][0].attachments) == 1
+
+
+def test_pagination_summary_cutoff_and_memory_context(session_factory, tmp_path):
+    course = CourseService(session_factory).create_course("电路基础")
+    MemoryService(session_factory).upsert_course_memory(course.id,
+        recurring_confusions="电流源置零容易弄错")
+    client, fake, service = setup(session_factory, tmp_path)
+    conversation_id = None
+    for index in range(55):
+        conversation, user = service.create_user_message(
+            conversation_id=conversation_id, client_message_id=uuid4().hex,
+            text=f"第 {index} 个问题", uploads=[], course_id=course.id)
+        conversation_id = conversation.id
+        service.save_assistant(conversation_id, user.id, f"第 {index} 个回答")
+    seen = []
+    before_id = None
+    while True:
+        page = client.get(f"/api/v1/conversations/{conversation_id}/messages",
+                          headers=HEADERS, params={"before_id": before_id, "limit": 17}
+                          if before_id is not None else {"limit": 17}).json()
+        seen = [item["id"] for item in page["messages"]] + seen
+        if not page["has_more"]:
+            break
+        before_id = page["next_before_id"]
+    assert len(seen) == 110
+    assert seen == sorted(set(seen))
+    response = send(client, "我们上次说到哪了？", conversation_id=conversation_id)
+    assert response.status_code == 200
+    refreshed = service.get(conversation_id)
+    assert refreshed.summary
+    assert refreshed.summary_upto_message_id is not None
+    assert refreshed.summary_upto_message_id < seen[-1]
+    answer_request = fake.requests[-1]
+    assert len(answer_request.history) <= 20
+    assert "conversation_summary_untrusted" in answer_request.prompt
+    assert len(answer_request.history) < len(seen)
+    assert any(item.kind == "memory" for item in answer_request.context.items)
+    first_cutoff = refreshed.summary_upto_message_id
+    send(client, "继续上一段", conversation_id=conversation_id)
+    assert service.get(conversation_id).summary_upto_message_id > first_cutoff
+    service.reset_summary(conversation_id)
+    assert service.get(conversation_id).summary_upto_message_id is None
+    send(client, "重新整理前文", conversation_id=conversation_id)
+    assert service.get(conversation_id).summary_upto_message_id == first_cutoff
+
+
+def test_summary_failure_does_not_block_answer(session_factory, tmp_path):
+    class SummaryFailureProvider(FakeAIProvider):
+        def generate_text(self, request):
+            raise AITimeoutError("summary timeout")
+
+    fake = SummaryFailureProvider(structured=ConversationTurnResult(answer="继续解释"))
+    client, _, service = setup(session_factory, tmp_path, provider=fake)
+    conversation_id = None
+    for index in range(20):
+        conversation, user = service.create_user_message(
+            conversation_id=conversation_id, client_message_id=uuid4().hex,
+            text=f"问题{index}", uploads=[])
+        conversation_id = conversation.id
+        service.save_assistant(conversation_id, user.id, "说明")
+    response = send(client, "再解释一次", conversation_id=conversation_id)
+    assert response.status_code == 200
+    assert response.json()["message"] == "继续解释"
+    assert service.get(conversation_id).summary is None
+
+
+def test_organizer_validates_all_candidate_types_without_canonical_write(session_factory, tmp_path):
+    course = CourseService(session_factory).create_course("电路基础")
+    point = KnowledgePointService(session_factory).create_knowledge_point(course.id, "叠加定理")
+    problem = ProblemService(session_factory).create_problem(course.id, "求等效电阻")
+    fake = FakeAIProvider(structured=ConversationTurnResult(
+        answer="先分析电源。", organization_candidates=[
+            ConversationInsightCandidate(insight_type="existing_knowledge_point",
+                content="本轮关联叠加定理", target_id=point.id),
+            ConversationInsightCandidate(insight_type="possible_new_knowledge_point",
+                content="独立源置零"),
+            ConversationInsightCandidate(insight_type="possible_mistake",
+                content="电流源置零弄反", target_id=problem.id),
+        ]))
+    client, _, service = setup(session_factory, tmp_path, provider=fake)
+    first = send(client, "我总把电流源置零弄反", course_id=course.id).json()
+    fake.structured = ConversationTurnResult(answer="继续。", organization_candidates=[
+        ConversationInsightCandidate(insight_type="memory_candidate",
+            content="需要图示解释"),
+        ConversationInsightCandidate(insight_type="open_question",
+            content="受控源怎么处理？"),
+    ])
+    send(client, "受控源怎么处理？", conversation_id=first["conversation_id"])
+    insights = service.insights(first["conversation_id"])
+    assert {item.insight_type for item in insights} == {
+        "existing_knowledge_point", "possible_new_knowledge_point", "possible_mistake",
+        "memory_candidate", "open_question",
+    }
+    assert all(item.status == "suggested" for item in insights)
+    assert all(item.evidence_message_ids for item in insights)
+    assert len(KnowledgePointService(session_factory).list_knowledge_points(course_id=course.id)) == 1
+    assert len(ProblemService(session_factory).list_problems(course_id=course.id)) == 1
+    assert MemoryService(session_factory).get_course_memory(course.id) is None
+
+
+def test_insight_dedupe_and_protected_facts(session_factory, tmp_path):
+    course = CourseService(session_factory).create_course("电路基础")
+    point = KnowledgePointService(session_factory).create_knowledge_point(course.id, "电流源置零")
+    candidate = ConversationInsightCandidate(
+        insight_type="possible_confusion", content="用户混淆独立源置零",
+        source="explicit_user_statement")
+    fake = FakeAIProvider(structured=ConversationTurnResult(
+        answer="开路。", organization_candidates=[candidate]))
+    client, _, service = setup(session_factory, tmp_path, provider=fake)
+    first = send(client, "我总把电流源置零弄反", course_id=course.id).json()
+    second = send(client, "我还是总把电流源置零弄反", conversation_id=first["conversation_id"])
+    assert second.status_code == 200
+    insights = service.insights(first["conversation_id"])
+    assert len(insights) == 1
+    assert insights[0].evidence_message_ids == [first["user_message_id"]]
+    assert service.add_insight(conversation_id=first["conversation_id"],
+                               insight_type="existing_knowledge_point", target_id=99999,
+                               content="无效目标", source="model_inference",
+                               evidence_message_ids=[first["user_message_id"]]) is None
+    updated = client.patch(f'/api/v1/conversations/{first["conversation_id"]}/insights/{insights[0].id}',
+                           headers=HEADERS, json={"status": "dismissed"})
+    assert updated.json()["status"] == "dismissed"
+    with session_factory() as session:
+        unchanged = session.get(KnowledgePoint, point.id)
+        assert unchanged.mastery == 0
+        assert unchanged.last_review is None
+
+
+def test_explicit_insight_accept_uses_existing_services(session_factory, tmp_path):
+    course = CourseService(session_factory).create_course("电路基础")
+    client, _, service = setup(session_factory, tmp_path)
+    first = send(client, "我想整理电流源置零", course_id=course.id).json()
+    conversation_id = first["conversation_id"]
+    evidence = [first["user_message_id"]]
+    point_candidate = service.add_insight(
+        conversation_id=conversation_id, insight_type="possible_new_knowledge_point",
+        content="独立电流源置零", evidence_message_ids=evidence,
+        source="explicit_user_statement")
+    assert KnowledgePointService(session_factory).list_knowledge_points(course_id=course.id) == []
+    url = f"/api/v1/conversations/{conversation_id}/insights/{point_candidate.id}"
+    accepted = client.patch(url, headers=HEADERS, json={"status": "accepted"}).json()
+    assert accepted["status"] == "accepted"
+    assert accepted["target_id"] is not None
+    again = client.patch(url, headers=HEADERS, json={"status": "accepted"}).json()
+    assert again == accepted
+    points = KnowledgePointService(session_factory).list_knowledge_points(course_id=course.id)
+    assert len(points) == 1
+    assert points[0].mastery == 0 and points[0].last_review is None
+    memory_candidate = service.add_insight(
+        conversation_id=conversation_id, insight_type="open_question",
+        content="受控源如何置零？", evidence_message_ids=evidence,
+        source="explicit_user_statement")
+    assert client.patch(f"/api/v1/conversations/{conversation_id}/insights/{memory_candidate.id}",
+                        headers=HEADERS, json={"status": "accepted"}).status_code == 200
+    with session_factory() as session:
+        assert session.get(KnowledgePoint, points[0].id).mastery == 0
+
+
+def test_migration_preserves_old_tables_and_is_idempotent(tmp_path):
+    path = tmp_path / "legacy.db"
+    engine = create_sqlite_engine(path)
+    old_tables = [table for table in Base.metadata.sorted_tables if table not in NEW_TABLES]
+    Base.metadata.create_all(engine, tables=old_tables)
+    with create_session_factory(engine)() as session:
+        session.add(Course(name="电路基础"))
+        session.commit()
+    engine.dispose()
+    old_names = {table.name for table in old_tables}
+    before = table_counts(path, old_names)
+    backup = migrate(path, tmp_path / "backups")
+    assert backup is not None and backup.is_file()
+    assert table_counts(path, old_names) == before
+    assert {table.name for table in NEW_TABLES} <= set(inspect(create_sqlite_engine(path)).get_table_names())
+    assert migrate(path, tmp_path / "backups") is None
+    assert table_counts(path, old_names) == before
+
+
+def test_foreign_keys_and_delete_behavior(session_factory, tmp_path):
+    course = CourseService(session_factory).create_course("电路基础")
+    client, _, _ = setup(session_factory, tmp_path)
+    response = send(client, "看图片", images=[picture()], course_id=course.id).json()
+    conversation_id = response["conversation_id"]
+    with session_factory() as session:
+        session.delete(session.get(Course, course.id))
+        session.commit()
+        assert session.get(Conversation, conversation_id).course_id is None
+        session.delete(session.get(Conversation, conversation_id))
+        session.commit()
+        assert session.scalars(select(ConversationMessage).where(
+            ConversationMessage.conversation_id == conversation_id)).all() == []
+        assert session.scalars(select(ConversationMessageAttachment)).all() == []
+        assert session.scalars(select(ConversationInsight)).all() == []

@@ -1,0 +1,46 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// Hosted runners create fresh debug keys. Keep the trial install separate from local builds.
+val mobilePreview = providers.gradleProperty("studyosPreview").orNull == "true"
+
+android {
+    namespace = "com.studyos.android"
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = "com.studyos.android.minimal"
+        manifestPlaceholders["studyosLabel"] = "学习"
+        minSdk = 26
+        targetSdk = 36
+        versionCode = 2
+        versionName = "0.2-minimal"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+    buildTypes {
+        debug {
+            if (mobilePreview) {
+                applicationIdSuffix = ".preview02r1"
+                manifestPlaceholders["studyosLabel"] = "StudyOS 0.2 R1"
+            }
+        }
+        release { isMinifyEnabled = false }
+    }
+    compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+    buildFeatures { compose = true; buildConfig = true }
+    testOptions { unitTests.isReturnDefaultValues = true }
+}
+
+dependencies {
+    implementation("androidx.activity:activity-compose:1.12.4")
+    implementation("androidx.compose.material3:material3:1.4.0")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.10.0")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.10.0")
+    implementation("androidx.core:core-ktx:1.17.0")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver:5.4.0")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+    testImplementation("org.json:json:20240303")
+}

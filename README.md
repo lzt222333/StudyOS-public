@@ -1,2 +1,50 @@
-# StudyOS-public
-StudyOS sanitized public snapshot
+# StudyOS
+
+个人学习工具的独立源码快照。Android 端可以离线整理课程资料，通过 FastAPI 在课程内进行文字和图片问答。另有一个可选的本地 Streamlit 界面。运行数据由使用者在本机产生。
+
+## 先用合成数据体验
+
+以下命令从项目根目录运行。使用 Python 3.12，建议先建虚拟环境。
+
+```sh
+python -m venv .venv
+# Linux 或 macOS
+. .venv/bin/activate
+# Windows PowerShell 改用 .\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m scripts.mobile_demo
+```
+
+演示只监听电脑的回环地址，终端会显示临时端口和访问 Token。固定答复仅验证问答和图片流转，不识图。输入 `r` 重启并保留本次演示数据，输入 `q` 正常退出并清除临时后端数据。Android 本机导入的资料独立保存。请勿分享终端截图。
+
+## 构建 Android
+
+使用 JDK 17 或兼容版本、Android SDK 36 和官方 Gradle 9.6.0。请核对 [Gradle 官方分发校验值](https://gradle.org/release-checksums/)。本快照不包含 Wrapper 脚本、JAR、预编译安装包或签名。设置 ANDROID_HOME 后可以直接构建，或在 android 目录运行 `gradle wrapper --gradle-version 9.6.0 --distribution-type bin` 自行生成 Wrapper。
+
+```sh
+cd android
+gradle -PstudyosPreview=true testDebugUnitTest assembleDebug
+```
+
+调试 APK 在 `android/app/build/outputs/apk/debug/`。请使用干净的测试设备，不要为换装而删除已有资料。安装后打开「课程」，选「电路基础」，用「＋ 添加」导入自备的测试 PNG 或 JPEG。单张提问图片不超过 5 MiB。
+
+如需连接演示，用 Android Studio 模拟器的调试版，在设置输入 `http://10.0.2.2:PORT` 和控制台显示的 Token，将 PORT 换成实际端口。点击板书旁的「提问」，输入问题并手动发送。回到首页，点「继续学习」可返回课程对话。USB 设备可先运行 `python -m scripts.mobile_demo --check-usb` 做只读检查。请勿将演示端口暴露到局域网或公网。
+
+## 可选本地服务
+
+在已激活的虚拟环境内运行以下命令初始化空数据库。访问令牌应通过本机安全环境配置注入 STUDYOS_API_TOKEN，至少 32 个随机 ASCII 字符。
+
+```sh
+python -c "from studyos.database.session import engine, init_database; init_database(engine)"
+python -m uvicorn studyos.api.app:load_app --factory --host 127.0.0.1 --port 8000
+```
+
+API 使用 Bearer 令牌。模型配置可选。启用前请确认允许向提供商发送问题、图片和相关上下文。仅在后端设置 STUDYOS_AI_PROVIDER、STUDYOS_AI_MODEL 和对应的 OPENAI_API_KEY 或 DEEPSEEK_API_KEY。支持的图片能力取决于适配器与模型。不要把密钥写入仓库、日志或 Android 客户端。非本机访问需自行配置可信 HTTPS。这个个人工具不提供多用户隔离。
+
+如需本地管理界面，运行 `python -m studyos.ui.remote_auth` 设置独立密码，再运行 `python -m streamlit run studyos/ui/app.py --server.address 127.0.0.1`。不要提交运行时产生的本机配置、数据、附件和日志。
+
+## 验证和分发
+
+在空白环境中运行 `python -m pytest -q`。测试使用合成数据和模拟响应。手动工作流仅做 Python 语法和 Android XML 检查，没有自动推送触发器。
+
+此快照不附带项目许可证。依赖项由各自的许可证约束。安装依赖、构建 Android 或使用外部模型前请分别核对相应条款和成本。

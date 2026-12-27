@@ -1,0 +1,10 @@
+database:
+  path: data/studyos.db
+
+app:
+  name: StudyOS
+
+attachments:
+  path: data/attachments
+  max_image_mb: 15
+  max_images_per_problem: 10

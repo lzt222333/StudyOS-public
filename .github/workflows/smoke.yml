@@ -2,6 +2,10 @@ name: Manual source smoke
 on:
   workflow_dispatch:
     inputs:
+      offline_trial:
+        description: Offline files only with the verified public trial (no build)
+        type: boolean
+        default: false
       windows_demo:
         description: Check the Windows USB demo only (no APK build)
         type: boolean
@@ -10,7 +14,7 @@ permissions:
   contents: read
 jobs:
   windows-demo:
-    if: inputs.windows_demo
+    if: ${{ inputs.windows_demo && !inputs.offline_trial }}
     runs-on: windows-2022
     timeout-minutes: 10
     steps:
@@ -37,7 +41,7 @@ jobs:
           .\.venv\Scripts\python.exe -m scripts.check_demo
 
   smoke:
-    if: ${{ !inputs.windows_demo }}
+    if: ${{ !inputs.windows_demo && !inputs.offline_trial }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -67,7 +71,18 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Fetch only the original trial APK for offline checks
+        if: inputs.offline_trial
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17971973617/zip" > trial.zip
+          echo '6b1b16e6d2f41786ece5920a1bf7918ef55d24c5015d8cee5b79d9e7a07347eb  trial.zip' | sha256sum -c -
+          unzip -p trial.zip app-debug.apk > trial.apk
+          echo 'edf7f7427834e802c7ba324829a7dcfe3cd9d47e0183a73be82a8ee33d72f284  trial.apk' | sha256sum -c -
       - name: Reuse the verified public proxy while available
+        if: ${{ !inputs.offline_trial }}
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: ${{ runner.temp }}
@@ -78,6 +93,7 @@ jobs:
             echo 'd03fa9a38cff7838ef5c122b7e32cb667a3d9c8c6b8ef9079865960c158fb884  proxy.apk' | sha256sum -c -
           fi
       - name: Build and verify the separate public trial
+        if: ${{ !inputs.offline_trial }}
         run: |
           export JAVA_HOME="$JAVA_HOME_17_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
@@ -114,8 +130,13 @@ jobs:
           adb shell settings put global window_animation_scale 0
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
-          python -m scripts.preview_smoke --coexist
+          if [[ "${{ inputs.offline_trial }}" == true ]]; then
+            python -m scripts.offline_smoke
+          else
+            python -m scripts.preview_smoke --coexist
+          fi
       - name: Retain only the verified debug APK for one day
+        if: ${{ !inputs.offline_trial }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: StudyOS-public-trial-debug

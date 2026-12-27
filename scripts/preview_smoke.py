@@ -37,7 +37,7 @@ def picture():
     return data.getvalue()
 
 
-def verify(api, turns, original_id=None):
+def verify(api, turns, original_id=None, with_image=True):
     rows = api.get("conversations").raise_for_status().json()
     assert len(rows) == 1 and rows[0]["course_name"] == COURSE
     cid = rows[0]["id"]
@@ -49,6 +49,9 @@ def verify(api, turns, original_id=None):
         assert user["role"] == "user" and user["content"] == question
         assert reply["role"] == "assistant" and ANSWER in reply["content"]
         assert user["conversation_id"] == reply["conversation_id"] == cid
+    if not with_image:
+        assert not messages[0]["attachments"]
+        return cid
     attachment, = messages[0]["attachments"]
     assert attachment["mime_type"] == "image/png"
     raw = api.get(f"conversation-attachments/{attachment['id']}").raise_for_status().content
@@ -225,20 +228,26 @@ def exercise(api, url, token):
             content = archive.read(name)
             assert not re.search(rb"PRIVATE KEY-----\s+[A-Za-z0-9+/]{48}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50}", content)
     assert "Success" in adb("install", "-t", apk)
-    target = "/sdcard/Download/" + BOARD
-    with tempfile.TemporaryDirectory() as folder:
-        source = Path(folder) / BOARD
-        source.write_bytes(picture())
-        adb("push", source, target)
-    shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
-          "-d", "file://" + target)
-    for _ in range(40):
-        if BOARD in shell("content", "query", "--uri", "content://media/external/images/media",
-                          "--projection", "_display_name"):
-            break
-        time.sleep(.5)
+    if upgrade:
+        from scripts import offline_smoke as offline
+        pdf = ("电路讲义.pdf", offline.fixture("V = I R", "PDF"))
+        offline.stage(BOARD, picture())
+        offline.stage(*pdf)
     else:
-        raise TimeoutError("MediaStore indexing")
+        target = "/sdcard/Download/" + BOARD
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / BOARD
+            source.write_bytes(picture())
+            adb("push", source, target)
+        shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+              "-d", "file://" + target)
+        for _ in range(40):
+            if BOARD in shell("content", "query", "--uri", "content://media/external/images/media",
+                              "--projection", "_display_name"):
+                break
+            time.sleep(.5)
+        else:
+            raise TimeoutError("MediaStore indexing")
     port = "tcp:" + url.rsplit(":", 1)[1]
     adb("reverse", "--no-rebind", port, port)
     try:
@@ -253,23 +262,49 @@ def exercise(api, url, token):
         tap(find("课程"))
         tap(find(COURSE))
         find("还没有资料")
-        pick_download(BOARD)
-        tap(find(f"用{BOARD} 提问"))
-        find("移除 ", True)
+        files = []
+        if upgrade:
+            offline.add(COURSE, files, *pdf)
+        with_image = True
+        try:
+            pick_download(BOARD)
+        except TimeoutError as error:
+            if not upgrade or str(error) not in {
+                    "indexed picker document", "Downloads root", "Downloads document"}:
+                raise
+            # Only recover before a document was chosen, never after an import failure.
+            assert "documentsui" in next(line for line in shell("dumpsys", "window").splitlines()
+                                         if "mCurrentFocus=" in line)
+            shell("input", "keyevent", "KEYCODE_BACK")
+            offline.rows(files)
+            tap(find("继续学习"))
+            with_image = False
+            print("PNG selection unverified. Checking upgrade with PDF and text.", flush=True)
+        if with_image:
+            files.append((BOARD, picture()))
+            tap(find(f"用{BOARD} 提问"))
+            find("移除 ", True)
+
+        def snapshot():
+            if not upgrade:
+                return local_board()
+            offline.check_storage(COURSE, files)
+            return sorted(shell("run-as", PACKAGE, "find", "files/minimal", "-type", "f").splitlines())
+
         assert api.get("conversations").json() == []
         print("PASS system picker and explicit send boundary", flush=True)
         enter(FIRST)
         tap(find("发送问题"))
         find("流程演示", True)
-        cid = verify(api, 1)
-        print("PASS first answer, course and original PNG bytes", flush=True)
-        before = local_board()
+        cid = verify(api, 1, with_image=with_image)
+        print("PASS first answer, course, original PNG verified:", with_image, flush=True)
+        before = snapshot()
         shell("am", "force-stop", PACKAGE)
         if upgrade:
             def installed(code):
                 assert f"versionCode={code} " in shell("dumpsys", "package", PACKAGE)
-                assert local_board() == before
-                verify(api, 1, cid)
+                assert snapshot() == before
+                verify(api, 1, cid, with_image)
 
             installed(3)
             rejected = subprocess.run(["adb", "-s", "emulator-5554", "install", "-r", control_apk],
@@ -285,8 +320,8 @@ def exercise(api, url, token):
             # The child starts its own disposable FastAPI server and SQLite DB.
             subprocess.run([sys.executable, "-m", "scripts.preview_smoke", "--trial"], check=True)
             assert shell("pm", "path", TRIAL_ID).startswith("package:")
-            assert local_board() == before
-            verify(api, 1, cid)
+            assert snapshot() == before
+            verify(api, 1, cid, with_image)
             print("PASS both installs present, proxy file and original turn intact", flush=True)
         launch()
         wait_for("reconnect", lambda ns: any(n["content-desc"] == "发送问题" for n in ns))
@@ -298,8 +333,12 @@ def exercise(api, url, token):
         find(NEXT)
         wait_for("follow-up reply", lambda ns: any("流程演示" in n["text"] for n in ns)
                  and any(n["content-desc"] == "添加图片" and n["enabled"] == "true" for n in ns))
-        verify(api, 2, cid)
-        assert local_board() == before
+        verify(api, 2, cid, with_image)
+        assert snapshot() == before
+        if upgrade:
+            tap(find("返回课程详情"))
+            offline.rows(files)
+            print("PASS restored course file list and original hashes", flush=True)
         print("PASS", PACKAGE, flush=True)
         print("PASS restart, original course and conversation, two complete turns", flush=True)
     finally:

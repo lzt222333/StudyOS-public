@@ -48,3 +48,17 @@ internal fun draftSlot(server: String, epoch: String, course: StudyCourse?, sess
     val hash = java.security.MessageDigest.getInstance("SHA-256").digest(scope.toByteArray())
     return "draft_" + hash.joinToString("") { "%02x".format(it) }
 }
+
+// Kept separately from editable text. Never issue a new ID for an uncertain turn.
+internal data class RetryText(val client: String, val question: String, val lastId: Int) {
+    fun encode() = "$lastId\n$client\n$question"
+
+    companion object {
+        fun read(value: String, currentId: Int): RetryText? {
+            val fields = value.split('\n', limit = 3)
+            if (fields.size != 3 || fields[0].toIntOrNull() != currentId || fields[2].isBlank()) return null
+            val id = runCatching { java.util.UUID.fromString(fields[1]) }.getOrNull() ?: return null
+            return RetryText(id.toString(), fields[2], currentId)
+        }
+    }
+}

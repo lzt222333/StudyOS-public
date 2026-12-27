@@ -53,7 +53,7 @@ class ServerConfig(context: Context) {
         String(cipher.doFinal(bytes, 12, bytes.size - 12), Charsets.UTF_8)
     }.getOrDefault("")
 
-    fun persist(slot: String, text: String) {
+    fun persist(slot: String, text: String, replace: String? = null) {
         val edit = preferences.edit().remove(slot)
         if (text.isNotBlank()) runCatching {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -61,6 +61,7 @@ class ServerConfig(context: Context) {
             check(cipher.iv.size == 12)
             cipher.updateAAD(slot.toByteArray())
             val bytes = cipher.iv + cipher.doFinal(text.toByteArray())
+            replace?.let { edit.remove(it) }
             edit.putString(slot, Base64.encodeToString(bytes, Base64.NO_WRAP))
         }
         edit.apply()

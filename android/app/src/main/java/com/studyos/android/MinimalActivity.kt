@@ -428,7 +428,7 @@ class MinimalActivity : Activity() {
         if (status.isNotBlank()) body.addView(text(status, 13, muted))
         if (pendingId != null && !busy) {
             body.addView(button("重试上一条消息") { pendingQuestion?.let { send(it, true) } })
-            body.addView(button("放弃重试") { pendingId = null; pendingQuestion = null; pendingImages = emptyList(); draft.clear(); status = "如服务器已收到消息，可从课程中重新打开对话。"; render() })
+            body.addView(button("放弃重试") { forgetRetry(); pendingId = null; pendingQuestion = null; pendingImages = emptyList(); draft.clear(); status = "如服务器已收到消息，可从课程中重新打开对话。"; render() })
         }
         body.space(10)
         if (pendingId == null) composer(body, false)
@@ -692,6 +692,28 @@ class MinimalActivity : Activity() {
             val history = recent?.let { api.messages(it.id).messages }.orEmpty()
             Triple(recent?.id, history, image)
         }) { (id, history, image) ->
+            // A newly created remote session supersedes an uncertain first turn.
+            if (id != null) slot(mapped, null)?.let { config.persist(it + "_retry", "") }
+            val saved = slot(mapped, id)?.let { owner ->
+                val key = owner + "_retry"
+                val record = config.restore(key)
+                val retry = RetryText.read(record, history.lastOrNull()?.id ?: 0)
+                if (record.isNotEmpty() && retry == null) config.persist(key, "")
+                retry
+            }
+            if (saved != null) {
+                pendingQuestion = saved.question
+                pendingId = saved.client
+                pendingImages = emptyList()
+                status = "上次发送未确认，可手动重试。"
+                messages = history.toMutableList()
+                messages.add(StudyMessage(0, "user", saved.question, emptyList()))
+                rememberCourse(mapped); chosen = mapped; chatCourse = mapped
+                session = id; proposal = null; page = "chat"
+                render()
+                if (image != null) toast("请先处理上次提问，再添加图片")
+                return@work
+            }
             if (image != null) {
                 try { draftFor(mapped, id).add(image) } catch (e: DraftError) { toast(e.message.orEmpty()); render(); return@work }
             }
@@ -700,17 +722,27 @@ class MinimalActivity : Activity() {
             page = "chat"; render()
         }
     }
+    private fun forgetRetry() {
+        if (chatCourse != null) currentSlot()?.let { config.persist(it + "_retry", "") }
+    }
+
     private fun send(question: String, retry: Boolean) {
         if (busy) return
         val client = if (retry) pendingId ?: return else UUID.randomUUID().toString()
         val imgs = if (retry) pendingImages else draft.images.toList()
         val previousSession = session; val course = chatCourse?.id
         flushText()
-        currentSlot()?.let { config.persist(it, "") }
+        if (!retry) currentSlot()?.let { owner ->
+            if (course != null && imgs.isEmpty()) {
+                val record = RetryText(client, question, messages.lastOrNull()?.id ?: 0)
+                config.persist(owner + "_retry", record.encode(), replace = owner)
+            } else config.persist(owner, "")
+        }
         if (!retry) messages.add(StudyMessage(0, "user", question, imgs))
         pendingId = client; pendingQuestion = question; pendingImages = imgs; draft.clear(); page = "chat"
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(shell.windowToken, 0)
         work({ api().turn(question, imgs, previousSession, client, course, null) }) { response ->
+            forgetRetry()
             session = response.conversationId ?: session
             messages.add(StudyMessage(response.assistantMessageId ?: 0, "assistant", response.message))
             proposal = response.confirmation; pendingId = null; pendingQuestion = null; pendingImages = emptyList()

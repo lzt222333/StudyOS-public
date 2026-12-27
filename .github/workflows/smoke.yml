@@ -2,6 +2,10 @@ name: Manual source smoke
 on:
   workflow_dispatch:
     inputs:
+      trial_retry:
+        description: Trial retry only (no upload)
+        type: boolean
+        default: false
       trial_drafts:
         description: Trial drafts only (no upload)
         type: boolean
@@ -26,7 +30,7 @@ permissions:
   contents: read
 jobs:
   trial-privacy:
-    if: ${{ inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts }}
+    if: ${{ inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -39,7 +43,7 @@ jobs:
           export PATH="$JAVA_HOME/bin:$PATH"
           bash scripts/check_android.sh --privacy
   windows-demo:
-    if: ${{ inputs.windows_demo && !inputs.offline_trial && !inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts }}
+    if: ${{ inputs.windows_demo && !inputs.offline_trial && !inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
     runs-on: windows-2022
     timeout-minutes: 10
     steps:
@@ -66,7 +70,7 @@ jobs:
           .\.venv\Scripts\python.exe -m scripts.check_demo
 
   smoke:
-    if: ${{ !inputs.windows_demo && !inputs.offline_trial && !inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts }}
+    if: ${{ !inputs.windows_demo && !inputs.offline_trial && !inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -86,7 +90,7 @@ jobs:
           PY
 
   trial-upgrade:
-    if: ${{ inputs.trial_upgrade && !inputs.trial_drafts }}
+    if: ${{ inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -133,7 +137,9 @@ jobs:
           adb shell settings put global window_animation_scale 0
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
-          if [[ "${{ inputs.trial_drafts }}" == true ]]; then
+          if [[ "${{ inputs.trial_retry }}" == true ]]; then
+            python -m scripts.retry_smoke --trial
+          elif [[ "${{ inputs.trial_drafts }}" == true ]]; then
             python -m scripts.draft_smoke --trial
           elif [[ "${{ inputs.trial_upgrade }}" == true ]]; then
             python -m scripts.preview_smoke --trial --upgrade
@@ -144,7 +150,7 @@ jobs:
           fi
 
   trial-drafts:
-    if: inputs.trial_drafts
+    if: inputs.trial_drafts || inputs.trial_retry
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -158,7 +164,7 @@ jobs:
           bash scripts/check_android.sh --privacy
       - *emulator
   android:
-    if: ${{ !inputs.windows_demo && !inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts }}
+    if: ${{ !inputs.windows_demo && !inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -179,7 +185,7 @@ jobs:
           unzip -p trial.zip app-debug.apk > trial.apk
           echo 'edf7f7427834e802c7ba324829a7dcfe3cd9d47e0183a73be82a8ee33d72f284  trial.apk' | sha256sum -c -
       - name: Reuse the verified public proxy while available
-        if: ${{ !inputs.offline_trial && !inputs.trial_upgrade && !inputs.trial_drafts }}
+        if: ${{ !inputs.offline_trial && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: ${{ runner.temp }}
@@ -190,14 +196,14 @@ jobs:
             echo 'd03fa9a38cff7838ef5c122b7e32cb667a3d9c8c6b8ef9079865960c158fb884  proxy.apk' | sha256sum -c -
           fi
       - name: Build and verify the separate public trial
-        if: ${{ !inputs.offline_trial && !inputs.trial_upgrade && !inputs.trial_drafts }}
+        if: ${{ !inputs.offline_trial && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
         run: |
           export JAVA_HOME="$JAVA_HOME_17_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
           bash scripts/check_android.sh --trial
       - *emulator
       - name: Retain only the verified debug APK for one day
-        if: ${{ !inputs.offline_trial && !inputs.trial_upgrade && !inputs.trial_drafts }}
+        if: ${{ !inputs.offline_trial && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: StudyOS-public-trial-debug

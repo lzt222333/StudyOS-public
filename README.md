@@ -17,6 +17,19 @@ python -m scripts.mobile_demo
 
 演示只监听电脑的回环地址，终端会显示临时端口和访问 Token。固定答复仅验证问答和图片流转，不识图。输入 `r` 重启并保留本次演示数据，输入 `q` 正常退出并清除临时后端数据。Android 本机导入的资料独立保存。请勿分享终端截图。
 
+### Windows 只试用 USB 演示
+
+在项目根目录打开 PowerShell。需要 Python 3.12 和 PATH 中的 Android SDK Platform-Tools。无需激活脚本，也不用改执行策略。仅连接一台已授权的 USB 测试设备，以下命令逐条执行，报错时停止。
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-demo.txt
+.\.venv\Scripts\python.exe -X utf8 -m scripts.mobile_demo --check-usb
+.\.venv\Scripts\python.exe -m scripts.mobile_demo --port 18765
+```
+
+预检只查询状态。服务启动后保留窗口，在另一个窗口执行 `adb -d reverse --no-rebind tcp:18765 tcp:18765`。若已有映射或端口被占用，保留原服务和映射。成功后在试用版设置填写 `http://127.0.0.1:18765` 和终端里的临时 Token。请直接在终端启动服务，重定向输出时不会显示 Token。结束时先用 `adb -d reverse --list` 确认仍是本次映射，仅移除自己成功创建的映射 `adb -d reverse --remove tcp:18765`，再输入 `q` 退出。
+
 ## 构建 Android
 
 使用 JDK 17 或兼容版本、Android SDK 36 和官方 Gradle 9.6.0。请核对 [Gradle 官方分发校验值](https://gradle.org/release-checksums/)。本快照不包含 Wrapper 脚本、JAR、预编译安装包或签名。设置 ANDROID_HOME 后可以直接构建，或在 android 目录运行 `gradle wrapper --gradle-version 9.6.0 --distribution-type bin` 自行生成 Wrapper。
@@ -49,6 +62,6 @@ API 使用 Bearer 令牌。模型配置可选。启用前请确认允许向提�
 
 在空白环境中运行 `python -m pytest -q`。测试使用合成数据和模拟响应。在 Linux 上安装 JDK 17、Android SDK Platform 36、Build-Tools 36.0.0、curl 和 unzip，设置 ANDROID_HOME 后，在仓库根目录运行 `bash scripts/check_android.sh`。脚本校验官方 Gradle 下载，运行 Android JVM 单测、构建预览调试包并打印 APK 和签名证书的 SHA-256。它不启动模拟器，也不验证真机。
 
-在 GitHub Actions 中选择 Manual source smoke，手动选择包含脚本的分支运行。工作流检查 Python 语法和 Android XML，并在标准 Linux 环境运行同一脚本。随后在一次性 Android 14 模拟器上连接仅监听本机的演示后端，导入合成 PNG，手动发送后强停并重开应用，从首页继续原课程追问。使用公开源码预览包代理旧 ID，核对独立试用版安装后代理的资料与会话。验证通过后只保留独立试用调试 APK 一天，不上传密钥、界面转储或数据库。可用 `python -m scripts.preview_smoke --api-only` 单独检查模拟服务，不涉及设备。临时调试签名可能每次不同，请保留旧安装和资料。
+在 GitHub Actions 中选择 Manual source smoke，手动选择包含脚本的分支运行。勾选 Windows USB 演示检查时，仅运行 Windows 上的命令替身和本机服务测试，不构建 APK。未勾选时执行以下流程。工作流检查 Python 语法和 Android XML，并在标准 Linux 环境运行同一脚本。随后在一次性 Android 14 模拟器上连接仅监听本机的演示后端，导入合成 PNG，手动发送后强停并重开应用，从首页继续原课程追问。使用公开源码预览包代理旧 ID，核对独立试用版安装后代理的资料与会话。验证通过后只保留独立试用调试 APK 一天，不上传密钥、界面转储或数据库。可用 `python -m scripts.preview_smoke --api-only` 单独检查模拟服务，不涉及设备。临时调试签名可能每次不同，请保留旧安装和资料。
 
 此快照不附带项目许可证。依赖项由各自的许可证约束。安装依赖、构建 Android 或使用外部模型前请分别核对相应条款和成本。

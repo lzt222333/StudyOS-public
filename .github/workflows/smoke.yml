@@ -1,9 +1,43 @@
 name: Manual source smoke
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      windows_demo:
+        description: Check the Windows USB demo only (no APK build)
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
+  windows-demo:
+    if: inputs.windows_demo
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.12'
+      - name: Exercise the demo from a Unicode path with spaces
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP ('StudyOS ' + [char]0x8BD5 + [char]0x7528)
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Copy-Item scripts,studyos,requirements-demo.txt -Destination $dir -Recurse
+          Set-Location -LiteralPath $dir
+          $env:TEMP = $dir
+          $env:TMP = $dir
+          if (!$PWD.Path.Contains([char]0x8BD5) -or !$PWD.Path.Contains(" ")) { throw "Unicode test path not active" }
+          python -m venv .venv
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe -m pip install -q -r requirements-demo.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe -m scripts.check_demo
+
   smoke:
+    if: ${{ !inputs.windows_demo }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -23,6 +57,7 @@ jobs:
           PY
 
   android:
+    if: ${{ !inputs.windows_demo }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read

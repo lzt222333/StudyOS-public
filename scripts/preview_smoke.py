@@ -1,0 +1,209 @@
+"""Disposable API 34 CI emulator only. Run as python -m scripts.preview_smoke."""
+import base64
+import io
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+from xml.etree import ElementTree
+
+import httpx
+from PIL import Image, ImageDraw
+
+from scripts.mobile_demo import ANSWER, run
+
+PACKAGE = "com.studyos.android.minimal.preview02r1"
+COURSE = "电路基础"
+BOARD = "Circuit.png"
+FIRST, NEXT = "BoardOne", "FollowTwo"
+
+
+def picture():
+    image = Image.new("RGB", (480, 280), "white")
+    pen = ImageDraw.Draw(image)
+    pen.rectangle((55, 65, 425, 215), outline="navy", width=5)
+    pen.rectangle((175, 44, 305, 86), fill="white", outline="navy", width=4)
+    pen.text((180, 115), "R = 10 ohm", fill="black", font_size=23)
+    data = io.BytesIO()
+    image.save(data, format="PNG")
+    return data.getvalue()
+
+
+def verify(api, turns, original_id=None):
+    rows = api.get("conversations").raise_for_status().json()
+    assert len(rows) == 1 and rows[0]["course_name"] == COURSE
+    cid = rows[0]["id"]
+    assert original_id is None or cid == original_id
+    messages = api.get(f"conversations/{cid}/messages").raise_for_status().json()["messages"]
+    assert len(messages) == turns * 2
+    for index, question in enumerate([FIRST, NEXT][:turns]):
+        user, reply = messages[2 * index:2 * index + 2]
+        assert user["role"] == "user" and user["content"] == question
+        assert reply["role"] == "assistant" and ANSWER in reply["content"]
+        assert user["conversation_id"] == reply["conversation_id"] == cid
+    attachment, = messages[0]["attachments"]
+    assert attachment["mime_type"] == "image/png"
+    raw = api.get(f"conversation-attachments/{attachment['id']}").raise_for_status().content
+    assert raw == picture()
+    return cid
+
+
+def api_test(api):
+    course = next(c for c in api.get("courses").json() if c["name"] == COURSE)
+    payload = dict(course_id=course["id"], client_message_id="first", text=FIRST,
+                   images=[dict(filename=BOARD, content_type="image/png",
+                                data_base64=base64.b64encode(picture()).decode())])
+    api.post("conversations/turns", json=payload).raise_for_status()
+    cid = verify(api, 1)
+    api.post("conversations/turns", json=dict(course_id=course["id"], conversation_id=cid,
+             client_message_id="second", text=NEXT)).raise_for_status()
+    verify(api, 2, cid)
+
+
+def adb(*args):
+    try:
+        result = subprocess.run(["adb", "-s", "emulator-5554", *map(str, args)],
+                                capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Emulator timed out: " + args[0]) from None
+    if result.returncode:
+        raise RuntimeError("Emulator command failed: " + args[0])
+    return result.stdout.decode(errors="replace").strip()
+
+
+def shell(*args):
+    return adb("shell", *args)
+
+
+def wait_for(stage, predicate):
+    end = time.monotonic() + 48
+    while time.monotonic() < end:
+        path = "/data/local/tmp/preview-ui.xml"
+        shell("rm", "-f", path)
+        shell("uiautomator", "dump", path)
+        xml = shell("cat", path)
+        shell("rm", "-f", path)
+        if "<hierarchy" in xml:
+            xml = xml[xml.index("<hierarchy"):]
+        if "</hierarchy>" in xml:
+            tree = ElementTree.fromstring(xml.split("</hierarchy>")[0] + "</hierarchy>")
+            match = predicate([node.attrib for node in tree.iter("node")])
+            if match:
+                return match
+        time.sleep(.35)
+    raise TimeoutError(stage)
+
+
+def find(label, partial=False):
+    def locate(nodes):
+        for node in nodes:
+            values = [node["text"], node["content-desc"]]
+            if node["enabled"] == "true" and any(
+                    (label in v if partial else label == v) for v in values):
+                return node
+    return wait_for(label, locate)
+
+
+def tap(node):
+    x, y, right, bottom = map(int, re.findall(r"\d+", node["bounds"]))
+    shell("input", "tap", (x + right) // 2, (y + bottom) // 2)
+
+
+def enter(value, index=0):
+    def field(nodes):
+        edits = [n for n in nodes if n["class"] == "android.widget.EditText" and n["enabled"] == "true"]
+        return edits[index] if len(edits) > index else None
+    tap(wait_for("editable field", field))
+    shell("input", "text", value)
+
+
+
+def launch():
+    shell("am", "start", "-W", "-n", PACKAGE + "/com.studyos.android.MinimalActivity")
+
+
+def exercise(api, url, token):
+    assert os.environ.get("GITHUB_ACTIONS") == "true" and __debug__
+    assert shell("getprop", "ro.boot.qemu") == "1" or shell("getprop", "ro.kernel.qemu") == "1"
+    assert shell("getprop", "ro.build.version.sdk") == "34"
+    assert not shell("pm", "list", "packages", PACKAGE)
+    apk = Path("android/app/build/outputs/apk/debug/app-debug.apk")
+    with zipfile.ZipFile(apk) as archive:
+        for name in archive.namelist():
+            assert not name.lower().endswith((".db", ".sqlite", ".sqlite3", ".jks", ".keystore",
+                                              ".pem", ".key", ".p12", ".env", ".log"))
+            content = archive.read(name)
+            assert not re.search(rb"PRIVATE KEY-----\s+[A-Za-z0-9+/]{48}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50}", content)
+    assert "Success" in adb("install", "-t", apk)
+    target = "/sdcard/Download/" + BOARD
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder) / BOARD
+        source.write_bytes(picture())
+        adb("push", source, target)
+    shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+          "-d", "file://" + target)
+    for _ in range(40):
+        if BOARD in shell("content", "query", "--uri", "content://media/external/images/media",
+                          "--projection", "_display_name"):
+            break
+        time.sleep(.5)
+    else:
+        raise TimeoutError("MediaStore indexing")
+    port = "tcp:" + url.rsplit(":", 1)[1]
+    adb("reverse", "--no-rebind", port, port)
+    try:
+        launch()
+        tap(find("设置"))
+        enter(url)
+        enter(token, 1)
+        tap(find("连接"))
+        wait_for("connected", lambda ns: any(
+            n["content-desc"] == "发送问题" for n in ns))
+        print("PASS connected through settings", flush=True)
+        tap(find("课程"))
+        tap(find(COURSE))
+        tap(find("＋ 添加"))
+        tap(find("Circuit", True))
+        tap(find("用Circuit.png 提问"))
+        find("移除 ", True)
+        assert api.get("conversations").json() == []
+        print("PASS system picker and explicit send boundary", flush=True)
+        enter(FIRST)
+        tap(find("发送问题"))
+        find("流程演示", True)
+        cid = verify(api, 1)
+        print("PASS first answer, course and original PNG bytes", flush=True)
+        shell("am", "force-stop", PACKAGE)
+        launch()
+        wait_for("reconnect", lambda ns: any(n["content-desc"] == "发送问题" for n in ns))
+        tap(find("继续学习 · " + COURSE, True))
+        find("流程演示", True)
+        find(FIRST)
+        enter(NEXT)
+        tap(find("发送问题"))
+        find(NEXT)
+        wait_for("follow-up reply", lambda ns: any("流程演示" in n["text"] for n in ns)
+                 and any(n["content-desc"] == "添加图片" and n["enabled"] == "true" for n in ns))
+        verify(api, 2, cid)
+        print("PASS restart, original course and conversation, two complete turns", flush=True)
+    finally:
+        adb("reverse", "--remove", port)
+
+
+def control(url, token):
+    with httpx.Client(base_url=url + "/api/v1/", trust_env=False, timeout=20,
+                      headers={"Authorization": "Bearer " + token}) as api:
+        if sys.argv[1:] == ["--api-only"]:
+            api_test(api)
+            print("PASS isolated API image and follow-up")
+        else:
+            exercise(api, url, token)
+    return "q"
+
+
+if __name__ == "__main__":
+    run(0, control)

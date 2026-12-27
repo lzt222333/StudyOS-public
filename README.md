@@ -65,3 +65,9 @@ API 使用 Bearer 令牌。模型配置可选。启用前请确认允许向提�
 在 GitHub Actions 中选择 Manual source smoke，手动选择包含脚本的分支运行。勾选 Windows USB 演示检查时，仅运行 Windows 上的命令替身和本机服务测试，不构建 APK。未勾选时执行以下流程。工作流检查 Python 语法和 Android XML，并在标准 Linux 环境运行同一脚本。随后在一次性 Android 14 模拟器上连接仅监听本机的演示后端，导入合成 PNG，手动发送后强停并重开应用，从首页继续原课程追问。使用公开源码预览包代理旧 ID，核对独立试用版安装后代理的资料与会话。验证通过后只保留独立试用调试 APK 一天，不上传密钥、界面转储或数据库。可用 `python -m scripts.preview_smoke --api-only` 单独检查模拟服务，不涉及设备。临时调试签名可能每次不同，请保留旧安装和资料。
 
 此快照不附带项目许可证。依赖项由各自的许可证约束。安装依赖、构建 Android 或使用外部模型前请分别核对相应条款和成本。
+
+### 公开试用版的系统备份
+
+仅从本次改动起用 `-PstudyosPublicTrial=true` 新建的 debug 包关闭 Android 自动备份。Android 8–11 使用旧版排除规则，Android 12 起分别排除云备份和设备迁移。范围包括课件、会话缓存、最近课程、服务器地址和加密凭据。换机或重装时不要依赖系统恢复，请另行保留课件原件。设备厂商的迁移工具可能有不同处理方式。
+
+这不删除本机资料、已存在的备份或服务器记录，也不改变主动发送、分享或同步。旧 APK、默认构建和其他预览不变。可在仓库根目录运行 `python3 scripts/check_trial_privacy.py` 检查源文件，或在 Linux Android 构建环境运行 `bash scripts/check_android.sh --privacy` 检查合并清单和单元测试。

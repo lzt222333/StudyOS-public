@@ -25,6 +25,9 @@ unzip -q "$tmp/gradle.zip" -d "$tmp"
 gradle="$tmp/gradle-9.6.0/bin/gradle"
 apk=app/build/outputs/apk/debug/app-debug.apk
 identity=-PstudyosPreview=true
+if [[ ${1:-} == --privacy ]]; then
+  identity=-PstudyosPublicTrial=true
+fi
 if [[ ${1:-} == --trial ]]; then
   identity=-PstudyosPublicTrial=true
   proxy="${RUNNER_TEMP:?}/proxy.apk"
@@ -49,6 +52,9 @@ if [[ ${1:-} == --trial ]]; then
   info=$("$aapt" dump badging "$apk")
   grep -Fq "application-label:'StudyOS 公开试用'" <<< "$info"
   grep -Fq 'application-debuggable' <<< "$info"
+fi
+if [[ ${1:-} == --privacy || ${1:-} == --trial ]]; then
+  python3 ../scripts/check_trial_privacy.py --merged
 fi
 python3 - <<'PY'
 from pathlib import Path

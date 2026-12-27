@@ -22,6 +22,12 @@ android {
         versionName = "0.2-minimal"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+    if (publicTrial) {
+        sourceSets.getByName("debug") {
+            manifest.srcFile("src/publicTrial/AndroidManifest.xml")
+            res.srcDir("src/publicTrial/res")
+        }
+    }
     buildTypes {
         debug {
             if (publicTrial) {

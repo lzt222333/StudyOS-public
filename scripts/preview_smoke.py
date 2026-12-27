@@ -80,6 +80,7 @@ def shell(*args):
 
 
 def wait_for(stage, predicate):
+    nodes = []
     end = time.monotonic() + 48
     while time.monotonic() < end:
         path = "/data/local/tmp/preview-ui.xml"
@@ -91,10 +92,20 @@ def wait_for(stage, predicate):
             xml = xml[xml.index("<hierarchy"):]
         if "</hierarchy>" in xml:
             tree = ElementTree.fromstring(xml.split("</hierarchy>")[0] + "</hierarchy>")
-            match = predicate([node.attrib for node in tree.iter("node")])
+            nodes = [node.attrib for node in tree.iter("node")]
+            match = predicate(nodes)
             if match:
                 return match
         time.sleep(.35)
+    # Do not publish UI text, credentials, XML or logcat.
+    packages = {node.get("package") for node in nodes}
+    focus = next((line for line in shell("dumpsys", "window").splitlines()
+                  if "mCurrentFocus=" in line), "")
+    print("UI timeout:", stage, "nodes:", len(nodes), "app:", PACKAGE in packages,
+          "focused:", PACKAGE in focus, "system:", "com.android.systemui" in packages,
+          "dialog:", "android" in packages, "anr:", "Application Not Responding" in focus,
+          "picker:", any("documentsui" in (name or "") for name in packages),
+          "crash:", PACKAGE in shell("logcat", "-b", "crash", "-d"), flush=True)
     raise TimeoutError(stage)
 
 
@@ -123,7 +134,12 @@ def enter(value, index=0):
 
 
 def launch():
-    shell("am", "start", "-W", "-n", PACKAGE + "/com.studyos.android.MinimalActivity")
+    shell("input", "keyevent", "KEYCODE_WAKEUP")
+    shell("wm", "dismiss-keyguard")
+    status = shell("am", "start", "-W", "-n", PACKAGE + "/com.studyos.android.MinimalActivity")
+    if "Status: ok" not in status:
+        raise RuntimeError("Activity launch did not report success")
+    print("PASS activity launch", flush=True)
 
 
 def exercise(api, url, token):

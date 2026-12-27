@@ -22,7 +22,34 @@ curl --proto '=https' --proto-redir '=https' -fsSL \
   https://downloads.gradle.org/distributions/gradle-9.6.0-bin.zip -o "$tmp/gradle.zip"
 (cd "$tmp" && echo 'bbaeb2fef8710818cf0e261201dab964c572f92b942812df0c3620d62a529a01  gradle.zip' | sha256sum -c -)
 unzip -q "$tmp/gradle.zip" -d "$tmp"
-"$tmp/gradle-9.6.0/bin/gradle" --no-daemon -PstudyosPreview=true :app:testDebugUnitTest :app:assembleDebug
+gradle="$tmp/gradle-9.6.0/bin/gradle"
+apk=app/build/outputs/apk/debug/app-debug.apk
+identity=-PstudyosPreview=true
+if [[ ${1:-} == --trial ]]; then
+  identity=-PstudyosPublicTrial=true
+  proxy="${RUNNER_TEMP:?}/proxy.apk"
+  if [[ ! -s "$proxy" ]]; then
+    echo 'Building a proxy from the public preview source'
+    "$gradle" --no-daemon -PstudyosPreview=true :app:assembleDebug
+    cp "$apk" "$proxy"
+  fi
+  "$signer" verify "$proxy"
+  aapt="$(dirname "$signer")/aapt"
+  check_id() {
+    local info
+    info=$("$aapt" dump badging "$1")
+    grep -Fq "package: name='$2'" <<< "$info"
+    echo "Verified application ID: $2"
+  }
+  check_id "$proxy" com.studyos.android.minimal.preview02r1
+fi
+"$gradle" --no-daemon "$identity" :app:testDebugUnitTest :app:assembleDebug
+if [[ ${1:-} == --trial ]]; then
+  check_id "$apk" com.studyos.android.minimal.publictrial
+  info=$("$aapt" dump badging "$apk")
+  grep -Fq "application-label:'StudyOS 公开试用'" <<< "$info"
+  grep -Fq 'application-debuggable' <<< "$info"
+fi
 python3 - <<'PY'
 from pathlib import Path
 from xml.etree import ElementTree
@@ -34,6 +61,5 @@ if not passed or any(case.find("failure") is not None or case.find("error") is n
     raise SystemExit("Expected passing Android JVM tests")
 print(f"Android JVM tests passed: {passed}")
 PY
-apk=app/build/outputs/apk/debug/app-debug.apk
 sha256sum "$apk"
 "$signer" verify --print-certs "$apk" | grep 'certificate SHA-256 digest:'

@@ -6,6 +6,9 @@ plugins {
 // Hosted runners create fresh debug keys. Keep the trial install separate from local builds.
 val mobilePreview = providers.gradleProperty("studyosPreview").orNull == "true"
 
+val publicTrial = providers.gradleProperty("studyosPublicTrial").orNull == "true"
+require(!(mobilePreview && publicTrial)) { "Choose one debug identity" }
+
 android {
     namespace = "com.studyos.android"
     compileSdk = 36
@@ -21,7 +24,10 @@ android {
     }
     buildTypes {
         debug {
-            if (mobilePreview) {
+            if (publicTrial) {
+                applicationIdSuffix = ".publictrial"
+                manifestPlaceholders["studyosLabel"] = "StudyOS 公开试用"
+            } else if (mobilePreview) {
                 applicationIdSuffix = ".preview02r1"
                 manifestPlaceholders["studyosLabel"] = "StudyOS 0.2 R1"
             }

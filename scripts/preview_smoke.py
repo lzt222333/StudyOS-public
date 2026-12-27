@@ -1,5 +1,6 @@
 """Disposable API 34 CI emulator only. Run as python -m scripts.preview_smoke."""
 import base64
+import hashlib
 import io
 import os
 import re
@@ -16,10 +17,13 @@ from PIL import Image, ImageDraw
 
 from scripts.mobile_demo import ANSWER, run
 
-PACKAGE = "com.studyos.android.minimal.preview02r1"
+TRIAL = "--trial" in sys.argv[1:]
+PROXY_ID = "com.studyos.android.minimal.preview02r1"
+TRIAL_ID = "com.studyos.android.minimal.publictrial"
+PACKAGE = TRIAL_ID if TRIAL else PROXY_ID
 COURSE = "电路基础"
-BOARD = "Circuit.png"
-FIRST, NEXT = "BoardOne", "FollowTwo"
+BOARD = "Trial.png" if TRIAL else "Circuit.png"
+FIRST, NEXT = ("TrialOne", "TrialTwo") if TRIAL else ("BoardOne", "FollowTwo")
 
 
 def picture():
@@ -27,7 +31,7 @@ def picture():
     pen = ImageDraw.Draw(image)
     pen.rectangle((55, 65, 425, 215), outline="navy", width=5)
     pen.rectangle((175, 44, 305, 86), fill="white", outline="navy", width=4)
-    pen.text((180, 115), "R = 10 ohm", fill="black", font_size=23)
+    pen.text((180, 115), "R = 20 ohm" if TRIAL else "R = 10 ohm", fill="black", font_size=23)
     data = io.BytesIO()
     image.save(data, format="PNG")
     return data.getvalue()
@@ -151,12 +155,24 @@ def launch():
     print("PASS activity launch", flush=True)
 
 
+def local_board():
+    paths = shell("run-as", PACKAGE, "find", "files/minimal", "-type", "f").splitlines()
+    path, = paths
+    assert re.fullmatch(r"files/minimal/[0-9a-f]+/[0-9a-f-]+__" + re.escape(BOARD), path)
+    digest = shell("run-as", PACKAGE, "sha256sum", path).split()[0]
+    assert digest == hashlib.sha256(picture()).hexdigest()
+    return path, digest
+
+
 def exercise(api, url, token):
     assert os.environ.get("GITHUB_ACTIONS") == "true" and __debug__
     assert shell("getprop", "ro.boot.qemu") == "1" or shell("getprop", "ro.kernel.qemu") == "1"
     assert shell("getprop", "ro.build.version.sdk") == "34"
     assert not shell("pm", "list", "packages", PACKAGE)
     apk = Path("android/app/build/outputs/apk/debug/app-debug.apk")
+    coexist = sys.argv[1:] == ["--coexist"]
+    if coexist:
+        apk = Path(os.environ["RUNNER_TEMP"]) / "proxy.apk"
     with zipfile.ZipFile(apk) as archive:
         for name in archive.namelist():
             assert not name.lower().endswith((".db", ".sqlite", ".sqlite3", ".jks", ".keystore",
@@ -191,9 +207,10 @@ def exercise(api, url, token):
         print("PASS connected through settings", flush=True)
         tap(find("课程"))
         tap(find(COURSE))
+        find("还没有资料")
         tap(find("＋ 添加"))
-        tap(find("Circuit", True))
-        tap(find("用Circuit.png 提问"))
+        tap(find(Path(BOARD).stem, True))
+        tap(find(f"用{BOARD} 提问"))
         find("移除 ", True)
         assert api.get("conversations").json() == []
         print("PASS system picker and explicit send boundary", flush=True)
@@ -202,7 +219,15 @@ def exercise(api, url, token):
         find("流程演示", True)
         cid = verify(api, 1)
         print("PASS first answer, course and original PNG bytes", flush=True)
+        before = local_board()
         shell("am", "force-stop", PACKAGE)
+        if coexist:
+            # The child starts its own disposable FastAPI server and SQLite DB.
+            subprocess.run([sys.executable, "-m", "scripts.preview_smoke", "--trial"], check=True)
+            assert shell("pm", "path", TRIAL_ID).startswith("package:")
+            assert local_board() == before
+            verify(api, 1, cid)
+            print("PASS both installs present, proxy file and original turn intact", flush=True)
         launch()
         wait_for("reconnect", lambda ns: any(n["content-desc"] == "发送问题" for n in ns))
         tap(find("继续学习 · " + COURSE, True))
@@ -214,6 +239,8 @@ def exercise(api, url, token):
         wait_for("follow-up reply", lambda ns: any("流程演示" in n["text"] for n in ns)
                  and any(n["content-desc"] == "添加图片" and n["enabled"] == "true" for n in ns))
         verify(api, 2, cid)
+        assert local_board() == before
+        print("PASS", PACKAGE, flush=True)
         print("PASS restart, original course and conversation, two complete turns", flush=True)
     finally:
         adb("reverse", "--remove", port)
@@ -222,7 +249,7 @@ def exercise(api, url, token):
 def control(url, token):
     with httpx.Client(base_url=url + "/api/v1/", trust_env=False, timeout=20,
                       headers={"Authorization": "Bearer " + token}) as api:
-        if sys.argv[1:] == ["--api-only"]:
+        if "--api-only" in sys.argv[1:]:
             api_test(api)
             print("PASS isolated API image and follow-up")
         else:

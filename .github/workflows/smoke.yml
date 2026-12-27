@@ -26,18 +26,29 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
     timeout-minutes: 28
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Build and verify the debug preview
+      - name: Reuse the verified public proxy while available
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17970395597/zip" > proxy.zip; then
+            echo 'ebc429d56342d2041778633077e86cb06852ca1a9b8d0b0200098400220b00e1  proxy.zip' | sha256sum -c -
+            unzip -p proxy.zip app-debug.apk > proxy.apk
+            echo 'd03fa9a38cff7838ef5c122b7e32cb667a3d9c8c6b8ef9079865960c158fb884  proxy.apk' | sha256sum -c -
+          fi
+      - name: Build and verify the separate public trial
         run: |
           export JAVA_HOME="$JAVA_HOME_17_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
-          bash scripts/check_android.sh
+          bash scripts/check_android.sh --trial
       - name: Exercise the preview on a disposable Android 14 emulator
-        timeout-minutes: 14
+        timeout-minutes: 18
         run: |
           python3 -m venv "$RUNNER_TEMP/preview"
           source "$RUNNER_TEMP/preview/bin/activate"
@@ -68,11 +79,11 @@ jobs:
           adb shell settings put global window_animation_scale 0
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
-          python -m scripts.preview_smoke
+          python -m scripts.preview_smoke --coexist
       - name: Retain only the verified debug APK for one day
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: StudyOS-preview-debug
+          name: StudyOS-public-trial-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 1

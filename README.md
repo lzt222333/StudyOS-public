@@ -26,6 +26,8 @@ cd android
 gradle -PstudyosPreview=true testDebugUnitTest assembleDebug
 ```
 
+独立试用构建使用 `gradle -PstudyosPublicTrial=true testDebugUnitTest assembleDebug`，不要同时传入预览参数。桌面名称为「StudyOS 公开试用」，应用 ID 为 `com.studyos.android.minimal.publictrial`。默认构建及原预览 ID 不变。两个应用的本机设置和资料独立，不迁移旧数据。若连接同一个后端，仍可能看到同一份服务器历史。请使用合成资料和独立演示服务。后续试用包的临时签名可能不同，不能保证覆盖安装。遇到签名冲突请保留原安装，不要卸载或清数据。
+
 调试 APK 在 `android/app/build/outputs/apk/debug/`。请使用干净的测试设备，不要为换装而删除已有资料。安装后打开「课程」，选「电路基础」，用「＋ 添加」导入自备的测试 PNG 或 JPEG。单张提问图片不超过 5 MiB。
 
 如需连接演示，用 Android Studio 模拟器的调试版，在设置输入 `http://10.0.2.2:PORT` 和控制台显示的 Token，将 PORT 换成实际端口。点击板书旁的「提问」，输入问题并手动发送。回到首页，点「继续学习」可返回课程对话。USB 设备可先运行 `python -m scripts.mobile_demo --check-usb` 做只读检查。请勿将演示端口暴露到局域网或公网。
@@ -47,6 +49,6 @@ API 使用 Bearer 令牌。模型配置可选。启用前请确认允许向提�
 
 在空白环境中运行 `python -m pytest -q`。测试使用合成数据和模拟响应。在 Linux 上安装 JDK 17、Android SDK Platform 36、Build-Tools 36.0.0、curl 和 unzip，设置 ANDROID_HOME 后，在仓库根目录运行 `bash scripts/check_android.sh`。脚本校验官方 Gradle 下载，运行 Android JVM 单测、构建预览调试包并打印 APK 和签名证书的 SHA-256。它不启动模拟器，也不验证真机。
 
-在 GitHub Actions 中选择 Manual source smoke，手动选择包含脚本的分支运行。工作流检查 Python 语法和 Android XML，并在标准 Linux 环境运行同一脚本。随后在一次性 Android 14 模拟器上连接仅监听本机的演示后端，导入合成 PNG，手动发送后强停并重开应用，从首页继续原课程追问。验证通过后只保留调试 APK 一天，不上传密钥、界面转储或数据库。可用 `python -m scripts.preview_smoke --api-only` 单独检查模拟服务，不涉及设备。临时调试签名可能每次不同，请保留旧安装和资料。
+在 GitHub Actions 中选择 Manual source smoke，手动选择包含脚本的分支运行。工作流检查 Python 语法和 Android XML，并在标准 Linux 环境运行同一脚本。随后在一次性 Android 14 模拟器上连接仅监听本机的演示后端，导入合成 PNG，手动发送后强停并重开应用，从首页继续原课程追问。使用公开源码预览包代理旧 ID，核对独立试用版安装后代理的资料与会话。验证通过后只保留独立试用调试 APK 一天，不上传密钥、界面转储或数据库。可用 `python -m scripts.preview_smoke --api-only` 单独检查模拟服务，不涉及设备。临时调试签名可能每次不同，请保留旧安装和资料。
 
 此快照不附带项目许可证。依赖项由各自的许可证约束。安装依赖、构建 Android 或使用外部模型前请分别核对相应条款和成本。

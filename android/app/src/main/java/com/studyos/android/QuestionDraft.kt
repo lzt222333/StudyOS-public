@@ -6,6 +6,20 @@ internal class DraftError(message: String) : Exception(message)
 
 internal class QuestionDraft {
     var text = ""
+    private var homeRetry: RetryText? = null
+
+    fun restoreHome(record: RetryText) {
+        homeRetry = record
+        text = record.question
+    }
+
+    fun homeClient() = homeRetry?.takeIf { it.question == text && images.isEmpty() }?.client
+    fun detachHomeRetry(): Boolean {
+        val hadRetry = homeRetry != null
+        homeRetry = null
+        return hadRetry
+    }
+
     private val pictures = mutableListOf<StudyImage>()
     val images: List<StudyImage> get() = pictures
 
@@ -17,7 +31,7 @@ internal class QuestionDraft {
     }
 
     fun remove(index: Int) { pictures.removeAt(index) }
-    fun clear() { text = ""; pictures.clear() }
+    fun clear() { text = ""; pictures.clear(); detachHomeRetry() }
 
     companion object {
         const val MAX_IMAGES = 4

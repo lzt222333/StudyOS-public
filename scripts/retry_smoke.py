@@ -24,14 +24,14 @@ def gateway(url):
             turn = self.path == "/api/v1/conversations/turns"
             if turn:
                 ids.append(json.loads(body)["client_message_id"])
-                if len(ids) == 1:
+                if len(ids) in (1, 6):
                     self.send_error(503)
                     return
             assert self.path.startswith("/api/v1/")
             with httpx.Client(trust_env=False, timeout=20) as client:
                 result = client.request(self.command, url + self.path, content=body, headers={
                     "Authorization": self.headers["Authorization"], "Content-Type": "application/json"})
-            if turn and len(ids) in (3, 4) and result.is_success:
+            if turn and len(ids) in (3, 4, 8) and result.is_success:
                 # FastAPI committed. Discard its answer and report a gateway failure.
                 self.send_error(502)
                 return
@@ -132,6 +132,68 @@ def android(api, address, token, ids):
     print("PASS follow-up retry and restart, six stable messages and no stale draft", flush=True)
 
 
+HOME = "HomeQuestion"
+MORE = "HomeFollow"
+
+
+def snapshot(api):
+    rows = api.get("conversations").raise_for_status().json()
+    return {row["id"]: (row["course_id"], api.get(
+        f"conversations/{row['id']}/messages").raise_for_status().json()["messages"])
+        for row in rows}
+
+
+def check_home(api, ids, client=None):
+    # Two identical new questions must not select each other's conversation.
+    before = snapshot(api)
+    assert len(before) == 1
+    for number, error in enumerate((503, 502)):
+        data = dict(text=HOME, client_message_id=f"home-{number}")
+        if client:
+            assert client.post("conversations/turns", json=data).status_code == error
+        else:
+            click("首页")
+            ui.enter(HOME)
+            click("发送问题")
+            pending(HOME)
+        uncertain = snapshot(api)
+        assert len(uncertain) == len(before) + int(error == 502)
+        if client:
+            client.post("conversations/turns", json=data).raise_for_status()
+        else:
+            restart(HOME)
+            assert len(ids) == 6 + number * 2
+            click("发送问题")
+            clean_editor()
+            ui.find("流程演示", True)
+        after = snapshot(api)
+        assert all(after[k] == before[k] for k in before)
+        if error == 502:
+            assert after == uncertain
+        cid, = after.keys() - before.keys()
+        course_id, messages = after[cid]
+        assert course_id is None and len(messages) == 2
+        assert messages[0]["content"] == HOME and ui.ANSWER in messages[1]["content"]
+        before = after
+        print("PASS home manual recovery", error, flush=True)
+    if client:
+        client.post("conversations/turns", json=dict(text=MORE, conversation_id=cid,
+                    client_message_id="home-follow")).raise_for_status()
+    else:
+        ui.enter(MORE)
+        click("发送问题")
+        clean_editor()
+        restart("")
+        clean_editor()
+    final = snapshot(api)
+    assert final.keys() == before.keys() and all(final[k] == before[k] for k in before if k != cid)
+    assert final[cid][1][:2] == messages and len(final[cid][1]) == 4
+    assert final[cid][1][2]["content"] == MORE and ui.ANSWER in final[cid][1][3]["content"]
+    assert len(ids) == 10 and len(set(ids)) == 6 and all(ids)
+    assert ids[5] == ids[6] and ids[7] == ids[8]
+    print("PASS separate home sessions, original IDs, explicit follow-up, unchanged course", flush=True)
+
+
 def control(url, token):
     with gateway(url) as (address, ids), httpx.Client(base_url=url + "/api/v1/", trust_env=False,
             headers={"Authorization": "Bearer " + token}) as api:
@@ -157,16 +219,18 @@ def control(url, token):
                         cid = ui.verify(api, 1, with_image=False)
                     else:
                         assert history(api, cid, 3) == final
+                check_home(api, ids, client)
         else:
             port = "tcp:" + address.rsplit(":", 1)[1]
             ui.adb("reverse", "--no-rebind", port, port)
             try:
                 android(api, address, token, ids)
+                check_home(api, ids)
             finally:
                 ui.adb("reverse", "--remove", port)
-        assert len(ids) == 5 and len(set(ids)) == 3 and all(ids)
+        assert len(set(ids[:5])) == 3
         assert ids[0] == ids[1] and ids[3] == ids[4]
-        print("PASS three distinct IDs, five attempts, three turns", flush=True)
+        print("PASS six IDs, ten attempts, six turns", flush=True)
     return "q"
 
 

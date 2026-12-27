@@ -63,7 +63,14 @@ class MinimalActivity : Activity() {
         if (trial && knownIdentity) config.slot(course, id) else null
     private fun draftFor(course: StudyCourse?, id: Int?) =
         drafts.getOrPut(course to (if (trial) id else null)) {
-            QuestionDraft().apply { slot(course, id)?.let { text = config.restore(it) } }
+            QuestionDraft().apply {
+                slot(course, id)?.let { owner ->
+                    text = config.restore(owner)
+                    if (course == null && id == null && text.isEmpty()) {
+                        RetryText.read(config.restore(owner + "_retry"), 0)?.let { restoreHome(it) }
+                    }
+                }
+            }
         }
     private val draft get() = if (page == "chat") draftFor(chatCourse, session) else draftFor(null, null)
     private fun currentSlot() = if (page == "chat") slot(chatCourse, session) else slot(null, null)
@@ -372,6 +379,9 @@ class MinimalActivity : Activity() {
         prompt.doAfterTextChanged {
             if (editor !== prompt) return@doAfterTextChanged
             updateSendState()
+            if (home && owner != null && model.detachHomeRetry()) {
+                config.persist(owner + "_retry", "")
+            }
             if (trial) model.text = editor.text.toString()
             if (owner != null) {
                 pendingSave?.let { timer.removeCallbacks(it) }
@@ -723,20 +733,25 @@ class MinimalActivity : Activity() {
         }
     }
     private fun forgetRetry() {
-        if (chatCourse != null) currentSlot()?.let { config.persist(it + "_retry", "") }
+        currentSlot()?.let { config.persist(it + "_retry", "") }
     }
 
     private fun send(question: String, retry: Boolean) {
         if (busy) return
-        val client = if (retry) pendingId ?: return else UUID.randomUUID().toString()
+        // Only the unchanged, manually submitted home first turn reuses its UUID.
+        val recovered = if (page == "home") draft.homeClient() else null
+        val client = if (retry) pendingId ?: return else recovered ?: UUID.randomUUID().toString()
         val imgs = if (retry) pendingImages else draft.images.toList()
         val previousSession = session; val course = chatCourse?.id
         flushText()
         if (!retry) currentSlot()?.let { owner ->
-            if (course != null && imgs.isEmpty()) {
+            if ((course != null || page == "home") && imgs.isEmpty()) {
                 val record = RetryText(client, question, messages.lastOrNull()?.id ?: 0)
                 config.persist(owner + "_retry", record.encode(), replace = owner)
-            } else config.persist(owner, "")
+            } else {
+                config.persist(owner, "")
+                if (page == "home") config.persist(owner + "_retry", "")
+            }
         }
         if (!retry) messages.add(StudyMessage(0, "user", question, imgs))
         pendingId = client; pendingQuestion = question; pendingImages = imgs; draft.clear(); page = "chat"

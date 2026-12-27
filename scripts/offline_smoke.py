@@ -45,7 +45,7 @@ def rows(expected):
     return ui.wait_for("course file list", match)
 
 
-def add(course, previous, name, content):
+def stage(name, content):
     local = Path(os.environ["RUNNER_TEMP"]) / name
     local.write_bytes(content)
     target = "/sdcard/Download/" + name
@@ -60,11 +60,27 @@ def add(course, previous, name, content):
         time.sleep(.5)
     else:
         raise TimeoutError("MediaStore indexing")
+    print("Indexed", name, flush=True)
+
+
+def add(course, previous, name, content):
     tap(find("＋ 添加"))
     stem = Path(name).stem
-    tap(ui.wait_for("indexed picker document", lambda ns: next(
-        (n for n in ns if "documentsui" in n["package"] and n["enabled"] == "true"
-         and any(stem in n[k] for k in ("text", "content-desc"))), None)))
+
+    def locate(nodes):
+        documents = [n for n in nodes if "documentsui" in n["package"]]
+        matches = [n for n in documents if any(stem in n[k] for k in ("text", "content-desc"))]
+        state.update(visible=len(documents), matching=len(matches),
+                     recent=any(n["text"] == "Recent" for n in documents),
+                     titles=sum(n.get("resource-id", "").endswith(":id/title") for n in documents))
+        return next((n for n in matches if n["enabled"] == "true"), None)
+
+    state = {}
+    try:
+        tap(ui.wait_for("indexed picker document", locate))
+    except TimeoutError:
+        print("Picker diagnostics", state, flush=True)
+        raise
     previous.append((name, content))
     rows(previous)
     check_storage(course, previous)
@@ -110,6 +126,12 @@ def main():
     shell("svc", "wifi", "disable")
     shell("svc", "data", "disable")
     assert shell("settings", "get", "global", "airplane_mode_on") == "1"
+    # Pre-index both names before DocumentsUI first loads its Recent list.
+    first = fixture("V = I R", "PDF")
+    second = fixture("P = V I", "PDF")
+    probability = fixture("P(heads) = 1/2", "PNG")
+    stage("概率练习.png", probability)
+    stage("电路讲义.pdf", first)
     ui.launch()
     tap(find("课程"))
     courses = {"电路基础": [], "概率论": []}
@@ -117,10 +139,11 @@ def main():
         tap(find(course))
         find("还没有资料")
         if course == "电路基础":
-            add(course, files, "电路讲义.pdf", fixture("V = I R", "PDF"))
-            add(course, files, "电路讲义.pdf", fixture("P = V I", "PDF"))
+            add(course, files, "电路讲义.pdf", first)
+            stage("电路讲义.pdf", second)
+            add(course, files, "电路讲义.pdf", second)
         else:
-            add(course, files, "概率练习.png", fixture("P(heads) = 1/2", "PNG"))
+            add(course, files, "概率练习.png", probability)
         tap(find("返回课程列表"))
     shell("am", "force-stop", APP)
     assert shell("settings", "get", "global", "airplane_mode_on") == "1"

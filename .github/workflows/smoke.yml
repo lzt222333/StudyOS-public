@@ -22,7 +22,7 @@ permissions:
   contents: read
 jobs:
   trial-privacy:
-    if: inputs.trial_privacy
+    if: ${{ inputs.trial_privacy && !inputs.trial_upgrade }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -35,7 +35,7 @@ jobs:
           export PATH="$JAVA_HOME/bin:$PATH"
           bash scripts/check_android.sh --privacy
   windows-demo:
-    if: ${{ inputs.windows_demo && !inputs.offline_trial && !inputs.trial_privacy }}
+    if: ${{ inputs.windows_demo && !inputs.offline_trial && !inputs.trial_privacy && !inputs.trial_upgrade }}
     runs-on: windows-2022
     timeout-minutes: 10
     steps:
@@ -81,8 +81,64 @@ jobs:
               ElementTree.parse(path)
           PY
 
+  trial-upgrade:
+    if: inputs.trial_upgrade
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build disposable upgrade pair
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          bash scripts/check_android.sh --upgrade
+      - &emulator
+        name: Exercise the preview on a disposable Android 14 emulator
+        timeout-minutes: 18
+        run: |
+          python3 -m venv "$RUNNER_TEMP/preview"
+          source "$RUNNER_TEMP/preview/bin/activate"
+          python -m pip install --quiet -r requirements.txt
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          test -c /dev/kvm
+          sudo chown "$(id -u)" /dev/kvm
+          image='system-images;android-34;google_apis;x86_64'
+          sdkmanager --install "emulator" "$image" > /dev/null
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/preview-avds"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avd="$ANDROID_AVD_HOME/preview.avd"
+          echo no | avdmanager create avd -n preview -k "$image" -d pixel_5 -p "$avd"
+          test -s "$avd/config.ini"
+          sed -i '/^hw.keyboard[ ]*=/d' "$avd/config.ini"
+          echo 'hw.keyboard=yes' >> "$avd/config.ini"
+          emulator @preview -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -camera-back none -camera-front none > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          export ANDROID_SERIAL=emulator-5554
+          timeout 240 bash -c 'until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do sleep 2; done'
+          adb shell svc power stayon true
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          timeout 60 bash -c 'until adb shell dumpsys user | grep -q RUNNING_UNLOCKED; do sleep 1; done'
+          adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.HOME > /dev/null
+          adb shell settings put secure show_ime_with_hard_keyboard 0
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          if [[ "${{ inputs.trial_upgrade }}" == true ]]; then
+            python -m scripts.preview_smoke --trial --upgrade
+          elif [[ "${{ inputs.offline_trial }}" == true ]]; then
+            python -m scripts.offline_smoke
+          else
+            python -m scripts.preview_smoke --coexist
+          fi
+
   android:
-    if: ${{ !inputs.windows_demo && !inputs.trial_privacy }}
+    if: ${{ !inputs.windows_demo && !inputs.trial_privacy && !inputs.trial_upgrade }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -119,51 +175,7 @@ jobs:
           export JAVA_HOME="$JAVA_HOME_17_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
           bash scripts/check_android.sh --trial
-      - name: Build disposable upgrade pair
-        if: ${{ inputs.trial_upgrade && !inputs.offline_trial }}
-        run: |
-          export JAVA_HOME="$JAVA_HOME_17_X64"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          bash scripts/check_android.sh --upgrade
-      - name: Exercise the preview on a disposable Android 14 emulator
-        timeout-minutes: 18
-        run: |
-          python3 -m venv "$RUNNER_TEMP/preview"
-          source "$RUNNER_TEMP/preview/bin/activate"
-          python -m pip install --quiet -r requirements.txt
-          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
-          test -c /dev/kvm
-          sudo chown "$(id -u)" /dev/kvm
-          image='system-images;android-34;google_apis;x86_64'
-          sdkmanager --install "emulator" "$image" > /dev/null
-          export ANDROID_AVD_HOME="$RUNNER_TEMP/preview-avds"
-          mkdir -p "$ANDROID_AVD_HOME"
-          avd="$ANDROID_AVD_HOME/preview.avd"
-          echo no | avdmanager create avd -n preview -k "$image" -d pixel_5 -p "$avd"
-          test -s "$avd/config.ini"
-          sed -i '/^hw.keyboard[ ]*=/d' "$avd/config.ini"
-          echo 'hw.keyboard=yes' >> "$avd/config.ini"
-          emulator @preview -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -camera-back none -camera-front none > "$RUNNER_TEMP/emulator.log" 2>&1 &
-          pid=$!
-          trap 'kill "$pid" 2>/dev/null || true' EXIT
-          export ANDROID_SERIAL=emulator-5554
-          timeout 240 bash -c 'until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do sleep 2; done'
-          adb shell svc power stayon true
-          adb shell input keyevent KEYCODE_WAKEUP
-          adb shell wm dismiss-keyguard
-          timeout 60 bash -c 'until adb shell dumpsys user | grep -q RUNNING_UNLOCKED; do sleep 1; done'
-          adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.HOME > /dev/null
-          adb shell settings put secure show_ime_with_hard_keyboard 0
-          adb shell settings put global window_animation_scale 0
-          adb shell settings put global transition_animation_scale 0
-          adb shell settings put global animator_duration_scale 0
-          if [[ "${{ inputs.offline_trial }}" == true ]]; then
-            python -m scripts.offline_smoke
-          elif [[ "${{ inputs.trial_upgrade }}" == true ]]; then
-            python -m scripts.preview_smoke --trial --upgrade
-          else
-            python -m scripts.preview_smoke --coexist
-          fi
+      - *emulator
       - name: Retain only the verified debug APK for one day
         if: ${{ !inputs.offline_trial && !inputs.trial_upgrade }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f

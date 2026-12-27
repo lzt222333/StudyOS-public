@@ -171,6 +171,11 @@ def exercise(api, url, token):
     assert not shell("pm", "list", "packages", PACKAGE)
     apk = Path("android/app/build/outputs/apk/debug/app-debug.apk")
     coexist = sys.argv[1:] == ["--coexist"]
+    upgrade = sys.argv[1:] == ["--trial", "--upgrade"]
+    if upgrade:
+        control_apk = apk
+        builds = Path(os.environ["RUNNER_TEMP"])
+        apk = builds / "trial-3.apk"
     if coexist:
         apk = Path(os.environ["RUNNER_TEMP"]) / "proxy.apk"
     with zipfile.ZipFile(apk) as archive:
@@ -221,6 +226,22 @@ def exercise(api, url, token):
         print("PASS first answer, course and original PNG bytes", flush=True)
         before = local_board()
         shell("am", "force-stop", PACKAGE)
+        if upgrade:
+            def installed(code):
+                assert f"versionCode={code} " in shell("dumpsys", "package", PACKAGE)
+                assert local_board() == before
+                verify(api, 1, cid)
+
+            installed(3)
+            rejected = subprocess.run(["adb", "-s", "emulator-5554", "install", "-r", control_apk],
+                                      capture_output=True, timeout=90)
+            assert rejected.returncode and b"INSTALL_FAILED_UPDATE_INCOMPATIBLE" in (
+                rejected.stdout + rejected.stderr)
+            installed(3)
+            print("PASS different signer rejected, version 3 file and thread intact", flush=True)
+            assert "Success" in adb("install", "-r", builds / "trial-4.apk")
+            installed(4)
+            print("PASS signed upgrade 3 to 4, file and thread intact", flush=True)
         if coexist:
             # The child starts its own disposable FastAPI server and SQLite DB.
             subprocess.run([sys.executable, "-m", "scripts.preview_smoke", "--trial"], check=True)

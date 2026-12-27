@@ -24,6 +24,11 @@ curl --proto '=https' --proto-redir '=https' -fsSL \
 unzip -q "$tmp/gradle.zip" -d "$tmp"
 gradle="$tmp/gradle-9.6.0/bin/gradle"
 apk=app/build/outputs/apk/debug/app-debug.apk
+if [[ ${1:-} == --upgrade ]]; then
+  python3 ../scripts/upgrade_fixture.py "$gradle"
+  python3 ../scripts/check_trial_privacy.py --merged
+  exit 0
+fi
 identity=-PstudyosPreview=true
 if [[ ${1:-} == --privacy ]]; then
   identity=-PstudyosPublicTrial=true

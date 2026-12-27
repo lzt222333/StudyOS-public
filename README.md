@@ -71,3 +71,16 @@ API 使用 Bearer 令牌。模型配置可选。启用前请确认允许向提�
 仅从本次改动起用 `-PstudyosPublicTrial=true` 新建的 debug 包关闭 Android 自动备份。Android 8–11 使用旧版排除规则，Android 12 起分别排除云备份和设备迁移。范围包括课件、会话缓存、最近课程、服务器地址和加密凭据。换机或重装时不要依赖系统恢复，请另行保留课件原件。设备厂商的迁移工具可能有不同处理方式。
 
 这不删除本机资料、已存在的备份或服务器记录，也不改变主动发送、分享或同步。旧 APK、默认构建和其他预览不变。可在仓库根目录运行 `python3 scripts/check_trial_privacy.py` 检查源文件，或在 Linux Android 构建环境运行 `bash scripts/check_android.sh --privacy` 检查合并清单和单元测试。
+
+### 可选的本地试用签名（Linux）
+
+只适用于从首次安装起就使用同一把自管调试密钥的 publictrial。已交付的临时签名 APK 不能用新密钥覆盖，请保留原安装和数据。无需现在操作。默认构建不读取这把密钥。
+
+如将来选择此方式，使用仓库外专用的单密钥 PKCS12 文件，别名为 `trial`，自行保管密钥与口令。不要使用生产密钥，不要把口令写入命令、配置或日志。按上面的 SDK、JDK 和 Gradle 要求，在仓库根目录执行以下示例，按提示输入口令。输出目录须支持硬链接。
+
+```bash
+(cd android && gradle -PstudyosPublicTrial=true -PtrialVersionCode=3 :app:assembleDebug)
+bash scripts/sign_local_trial.sh "$HOME/trial.p12" 3 "$HOME/trial-3.apk"
+```
+
+仅使用仓库外的输出包。下次递增两处版本号和输出文件名，核对证书 SHA-256 与首次记录一致，再在同一授权测试设备上覆盖安装。签名不符、密钥丢失或安装失败时停止，保留原安装和资料。本流程不提供数据迁移或正式发布签名。

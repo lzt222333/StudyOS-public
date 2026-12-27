@@ -45,6 +45,18 @@ android {
     testOptions { unitTests.isReturnDefaultValues = true }
 }
 
+androidComponents {
+    if (publicTrial) {
+        onVariants(selector().withBuildType("debug")) { variant ->
+            providers.gradleProperty("trialVersionCode").orNull?.let { raw ->
+                val code = raw.toInt()
+                require(code in 1..2100000000)
+                variant.outputs.forEach { it.versionCode.set(code) }
+            }
+        }
+    }
+}
+
 dependencies {
     implementation("androidx.activity:activity-compose:1.12.4")
     implementation("androidx.compose.material3:material3:1.4.0")

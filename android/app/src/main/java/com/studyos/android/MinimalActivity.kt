@@ -56,10 +56,29 @@ class MinimalActivity : Activity() {
     private var chatCourse: StudyCourse? = null
     private var messages = mutableListOf<StudyMessage>()
     private var proposal: StudyConfirmation? = null
-    // A null key is the home / unclassified conversation. Drafts stay in process memory.
-    private val drafts = mutableMapOf<StudyCourse?, QuestionDraft>()
-    private fun draftFor(course: StudyCourse?) = drafts.getOrPut(course) { QuestionDraft() }
-    private val draft get() = draftFor(if (page == "chat") chatCourse else null)
+    private val trial by lazy { packageName == "com.studyos.android.minimal.publictrial" }
+    private var knownIdentity = false
+    private val drafts = mutableMapOf<Pair<StudyCourse?, Int?>, QuestionDraft>()
+    private fun slot(course: StudyCourse?, id: Int?) =
+        if (trial && knownIdentity) config.slot(course, id) else null
+    private fun draftFor(course: StudyCourse?, id: Int?) =
+        drafts.getOrPut(course to (if (trial) id else null)) {
+            QuestionDraft().apply { slot(course, id)?.let { text = config.restore(it) } }
+        }
+    private val draft get() = if (page == "chat") draftFor(chatCourse, session) else draftFor(null, null)
+    private fun currentSlot() = if (page == "chat") slot(chatCourse, session) else slot(null, null)
+
+    private val timer = android.os.Handler(android.os.Looper.getMainLooper())
+    private var pendingSave: Runnable? = null
+    private fun flushText() {
+        pendingSave?.let { timer.removeCallbacks(it); it.run() }
+    }
+
+    override fun onPause() {
+        flushText()
+        super.onPause()
+    }
+
     private var pendingId: String? = null
     private var pendingQuestion: String? = null
     private var pendingImages = emptyList<StudyImage>()
@@ -81,7 +100,7 @@ class MinimalActivity : Activity() {
         val server: String, val token: String?, val connected: Boolean,
         val courses: List<StudyCourse>, val page: String, val chosen: StudyCourse?,
         val course: StudyCourse?, val session: Int?, val messages: List<StudyMessage>,
-        val proposal: StudyConfirmation?, val drafts: Map<StudyCourse?, QuestionDraft>
+        val proposal: StudyConfirmation?, val drafts: Map<Pair<StudyCourse?, Int?>, QuestionDraft>
     ) : android.os.Binder()
 
     private var pickingImage = false
@@ -101,6 +120,7 @@ class MinimalActivity : Activity() {
         config = ServerConfig(this)
         val server = config.server()
         val token = config.token()
+        knownIdentity = !token.isNullOrBlank()
         val picker = savedInstanceState?.getBinder("imagePicker") as? PickerReturn
         if (picker != null && picker.server == server && picker.token == token) {
             pickingImage = true
@@ -169,7 +189,10 @@ class MinimalActivity : Activity() {
     private fun lastCourse() = courseList().firstOrNull { it.name == prefs.getString("last_course", "") }
     private fun rememberCourse(c: StudyCourse) { prefs.edit().putString("last_course", c.name).apply() }
     private fun select(c: StudyCourse) { chosen = c; rememberCourse(c); go("course") }
-    private fun captureDraft() { if ((page == "home" || page == "chat") && ::prompt.isInitialized) draft.text = prompt.text.toString() }
+    private fun captureDraft() {
+        flushText()
+        if ((page == "home" || page == "chat") && ::prompt.isInitialized) draft.text = prompt.text.toString()
+    }
     private fun go(p: String) {
         if (busy) return
         if (pendingId != null && p != "chat") { toast("请先重试当前消息"); return }
@@ -343,7 +366,23 @@ class MinimalActivity : Activity() {
         tools.addView(submit)
         sendButton = submit
         updateSendState()
-        prompt.doAfterTextChanged { updateSendState() }
+        val editor = prompt
+        val owner = currentSlot()
+        val model = draft
+        prompt.doAfterTextChanged {
+            if (editor !== prompt) return@doAfterTextChanged
+            updateSendState()
+            if (trial) model.text = editor.text.toString()
+            if (owner != null) {
+                pendingSave?.let { timer.removeCallbacks(it) }
+                val save = Runnable {
+                    pendingSave = null
+                    config.persist(owner, model.text)
+                }
+                pendingSave = save
+                if (model.text.isBlank()) save.run() else timer.postDelayed(save, 300)
+            }
+        }
         panel.addView(tools)
     }
 
@@ -615,12 +654,13 @@ class MinimalActivity : Activity() {
         val switching = previousServer.isNotBlank() && (previousServer != s || config.token() != t)
         work({
             val courses = fetchCourses(s, t)
-            config.save(s, t); courses
+            config.save(s, t, trial && (switching || previousServer.isBlank())); courses
         }, failed = { error ->
             status = connectionHint(error)
             render()
             onFailure?.invoke(error) ?: toast(status)
         }) { courses ->
+            knownIdentity = true
             if (switching) {
                 drafts.clear(); messages.clear(); session = null; proposal = null
                 chatCourse = null; chosen = null; page = "home"
@@ -638,10 +678,6 @@ class MinimalActivity : Activity() {
         val mapped = remoteCourses.firstOrNull { it.id == c.id && it.name == c.name }
             ?: remoteCourses.singleOrNull { it.name == c.name }
         if (mapped == null) { toast("请先在服务器确认同名课程"); return }
-        val target = draftFor(mapped)
-        if (picture != null && target.images.size >= QuestionDraft.MAX_IMAGES) {
-            toast("一次最多附加四张图片，请先在对话里移除一张"); return
-        }
         // Keep the current screen and draft intact until both the image and history are ready.
         work({
             val image = picture?.let { file ->
@@ -657,7 +693,7 @@ class MinimalActivity : Activity() {
             Triple(recent?.id, history, image)
         }) { (id, history, image) ->
             if (image != null) {
-                try { target.add(image) } catch (e: DraftError) { toast(e.message.orEmpty()) }
+                try { draftFor(mapped, id).add(image) } catch (e: DraftError) { toast(e.message.orEmpty()); render(); return@work }
             }
             rememberCourse(mapped); chosen = mapped; chatCourse = mapped
             session = id; messages = history.toMutableList(); proposal = null
@@ -669,6 +705,8 @@ class MinimalActivity : Activity() {
         val client = if (retry) pendingId ?: return else UUID.randomUUID().toString()
         val imgs = if (retry) pendingImages else draft.images.toList()
         val previousSession = session; val course = chatCourse?.id
+        flushText()
+        currentSlot()?.let { config.persist(it, "") }
         if (!retry) messages.add(StudyMessage(0, "user", question, imgs))
         pendingId = client; pendingQuestion = question; pendingImages = imgs; draft.clear(); page = "chat"
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(shell.windowToken, 0)

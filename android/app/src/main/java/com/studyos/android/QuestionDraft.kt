@@ -39,3 +39,12 @@ internal class QuestionDraft {
         }
     }
 }
+
+// The connection generation is random, never derived from a credential.
+internal fun draftSlot(server: String, epoch: String, course: StudyCourse?, session: Int?): String? {
+    if (server.isBlank() || epoch.isBlank() || (course == null && session != null)) return null
+    val scope = listOf(server, epoch, course?.id.toString(), course?.name.orEmpty(), session.toString())
+        .joinToString("") { "${it.length}:$it" }
+    val hash = java.security.MessageDigest.getInstance("SHA-256").digest(scope.toByteArray())
+    return "draft_" + hash.joinToString("") { "%02x".format(it) }
+}

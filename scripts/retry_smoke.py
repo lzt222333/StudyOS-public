@@ -31,7 +31,7 @@ def gateway(url):
             with httpx.Client(trust_env=False, timeout=20) as client:
                 result = client.request(self.command, url + self.path, content=body, headers={
                     "Authorization": self.headers["Authorization"], "Content-Type": "application/json"})
-            if turn and len(ids) == 3 and result.is_success:
+            if turn and len(ids) in (3, 4) and result.is_success:
                 # FastAPI committed. Discard its answer and report a gateway failure.
                 self.send_error(502)
                 return
@@ -56,6 +56,27 @@ def gateway(url):
 def pending(question):
     ui.find("重试上一条消息")
     ui.find(question)
+
+
+FOLLOW = "AfterRecovery"
+
+
+def history(api, cid, turns):
+    ui.verify(api, turns, cid, with_image=False)
+    rows = api.get(f"conversations/{cid}/messages").raise_for_status().json()["messages"]
+    if turns == 3:
+        assert rows[-2]["role"] == "user" and rows[-2]["content"] == FOLLOW
+        assert rows[-1]["role"] == "assistant" and ui.ANSWER in rows[-1]["content"]
+    keys = [row["id"] for row in rows]
+    assert len(set(keys)) == 2 * turns
+    return keys
+
+
+def clean_editor():
+    editor("")
+    # Check only a count, never dump encrypted preferences or UI contents.
+    assert ui.shell("run-as " + ui.PACKAGE +
+                    " grep -c draft_ shared_prefs/studyos_server.xml || true") == "0"
 
 
 def android(api, address, token, ids):
@@ -83,14 +104,32 @@ def android(api, address, token, ids):
     ui.enter(ui.NEXT)
     click("发送问题")
     pending(ui.NEXT)
-    ui.verify(api, 2, cid, with_image=False)
+    committed = history(api, cid, 2)
     assert len(ids) == 3
-    click("重试上一条消息")
-    editor("")
     restart("")
     course(ui.COURSE, "")
-    ui.verify(api, 2, cid, with_image=False)
-    print("PASS post-commit 502, manual retry, empty editor on restart", flush=True)
+    clean_editor()
+    nodes = ui.wait_for("recovered turn", lambda ns: ns if any(
+        n["text"] == ui.NEXT for n in ns) else None)
+    labels = [n["text"] for n in nodes]
+    assert labels.count(ui.NEXT) == 1 and "重试上一条消息" not in labels
+    assert sum("流程演示" in label for label in labels[labels.index(ui.NEXT)+1:]) == 1
+    assert history(api, cid, 2) == committed and len(ids) == 3
+    print("PASS post-commit 502, force-stop before retry, four unchanged messages and no replay", flush=True)
+
+    # Keep the previous in-process retry case on the explicit follow-up.
+    ui.enter(FOLLOW)
+    click("发送问题")
+    pending(FOLLOW)
+    final = history(api, cid, 3)
+    assert final[:4] == committed and len(ids) == 4
+    click("重试上一条消息")
+    clean_editor()
+    restart("")
+    course(ui.COURSE, "")
+    clean_editor()
+    assert history(api, cid, 3) == final
+    print("PASS follow-up retry and restart, six stable messages and no stale draft", flush=True)
 
 
 def control(url, token):
@@ -101,16 +140,23 @@ def control(url, token):
                               headers={"Authorization": "Bearer " + token}) as client:
                 course_id = next(c["id"] for c in client.get("courses").json() if c["name"] == ui.COURSE)
                 cid = None
-                for i, (text, error) in enumerate([(ui.FIRST, 503), (ui.NEXT, 502)]):
+                for i, (text, error) in enumerate([(ui.FIRST, 503), (ui.NEXT, 502), (FOLLOW, 502)]):
                     data = dict(text=text, course_id=course_id, conversation_id=cid,
                                 client_message_id=f"synthetic-{i}")
                     assert client.post("conversations/turns", json=data).status_code == error
-                    if i:
-                        ui.verify(api, 2, cid, with_image=False)
+                    if i == 1:
+                        committed = history(api, cid, 2)
+                        continue
+                    elif i == 2:
+                        final = history(api, cid, 3)
+                        assert final[:4] == committed
                     else:
                         assert not api.get("conversations").json()
                     client.post("conversations/turns", json=data).raise_for_status()
-                    cid = ui.verify(api, i+1, cid, with_image=False)
+                    if not i:
+                        cid = ui.verify(api, 1, with_image=False)
+                    else:
+                        assert history(api, cid, 3) == final
         else:
             port = "tcp:" + address.rsplit(":", 1)[1]
             ui.adb("reverse", "--no-rebind", port, port)
@@ -118,8 +164,9 @@ def control(url, token):
                 android(api, address, token, ids)
             finally:
                 ui.adb("reverse", "--remove", port)
-        assert len(ids) == 4 and ids[0] == ids[1] != ids[2] == ids[3] and all(ids)
-        print("PASS two distinct IDs, four attempts, two turns", flush=True)
+        assert len(ids) == 5 and len(set(ids)) == 3 and all(ids)
+        assert ids[0] == ids[1] and ids[3] == ids[4]
+        print("PASS three distinct IDs, five attempts, three turns", flush=True)
     return "q"
 
 

@@ -137,6 +137,46 @@ def tap(node):
     shell("input", "tap", (x + right) // 2, (y + bottom) // 2)
 
 
+def pick_download(name):
+    tap(find("＋ 添加"))
+    stem = Path(name).stem
+
+    def locate(nodes):
+        documents = [n for n in nodes if "documentsui" in n["package"]]
+        matches = [n for n in documents if any(stem in n[k] for k in ("text", "content-desc"))]
+        state.update(visible=len(documents), matching=len(matches),
+                     recent=any(n["text"] == "Recent" for n in documents),
+                     titles=sum(n.get("resource-id", "").endswith(":id/title") for n in documents))
+        target = next((n for n in matches if n["enabled"] == "true"), None)
+        if target:
+            state.update(title=target.get("resource-id", "").endswith(":id/title"),
+                         text=stem in target["text"], description=stem in target["content-desc"])
+            return target
+        # Recent can omit a document even after MediaStore indexes it.
+        if state["recent"] and not matches and not state.get("drawer"):
+            return next((n for n in documents if n["content-desc"] in
+                         ("Show roots", "Show navigation drawer", "Open navigation drawer")
+                         and n["enabled"] == "true"), None)
+
+    state = {}
+    try:
+        node = wait_for("indexed picker document", locate)
+        if not state["matching"]:
+            print("Recent missing fixture", state, flush=True)
+            state["drawer"] = True
+            tap(node)
+            tap(wait_for("Downloads root", lambda ns: next(
+                (n for n in ns if "documentsui" in n["package"] and n["text"] == "Downloads"
+                 and n["enabled"] == "true"), None)))
+            node = wait_for("Downloads document", locate)
+        assert state["matching"] and (state["text"] or state["description"])
+        print("Picker match", state, flush=True)
+        tap(node)
+    except TimeoutError:
+        print("Picker diagnostics", state, flush=True)
+        raise
+
+
 def enter(value, index=0):
     def field(nodes):
         edits = [n for n in nodes if n["class"] == "android.widget.EditText" and n["enabled"] == "true"]
@@ -213,8 +253,7 @@ def exercise(api, url, token):
         tap(find("课程"))
         tap(find(COURSE))
         find("还没有资料")
-        tap(find("＋ 添加"))
-        tap(find(Path(BOARD).stem, True))
+        pick_download(BOARD)
         tap(find(f"用{BOARD} 提问"))
         find("移除 ", True)
         assert api.get("conversations").json() == []

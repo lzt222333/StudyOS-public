@@ -81,13 +81,20 @@ def shell(*args):
 
 def wait_for(stage, predicate):
     nodes = []
+    missing = 0
     end = time.monotonic() + 48
     while time.monotonic() < end:
         path = "/data/local/tmp/preview-ui.xml"
         shell("rm", "-f", path)
+        # During picker transitions dump can exit successfully without a file.
+        # Read only a fresh snapshot. Never replay the preceding UI action.
         shell("uiautomator", "dump", path)
-        xml = shell("cat", path)
-        shell("rm", "-f", path)
+        try:
+            xml = shell(f'if test -s {path}; then cat {path}; fi')
+        finally:
+            shell("rm", "-f", path)
+        if "</hierarchy>" not in xml:
+            missing += 1
         if "<hierarchy" in xml:
             xml = xml[xml.index("<hierarchy"):]
         if "</hierarchy>" in xml:
@@ -95,13 +102,15 @@ def wait_for(stage, predicate):
             nodes = [node.attrib for node in tree.iter("node")]
             match = predicate(nodes)
             if match:
+                if missing:
+                    print("Missing UI snapshots before match:", missing, flush=True)
                 return match
         time.sleep(.35)
     # Do not publish UI text, credentials, XML or logcat.
     packages = {node.get("package") for node in nodes}
     focus = next((line for line in shell("dumpsys", "window").splitlines()
                   if "mCurrentFocus=" in line), "")
-    print("UI timeout:", stage, "nodes:", len(nodes), "app:", PACKAGE in packages,
+    print("UI timeout:", stage, "missing:", missing, "nodes:", len(nodes), "app:", PACKAGE in packages,
           "focused:", PACKAGE in focus, "system:", "com.android.systemui" in packages,
           "dialog:", "android" in packages, "anr:", "Application Not Responding" in focus,
           "picker:", any("documentsui" in (name or "") for name in packages),

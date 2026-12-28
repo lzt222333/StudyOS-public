@@ -6,6 +6,7 @@ import hashlib
 import re
 from collections.abc import Callable, Sequence
 
+from PIL import Image
 from sqlalchemy import exists, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -16,7 +17,7 @@ from studyos.database.models import (
     ConversationMessageAttachment, Course, KnowledgePoint, Problem, utc_now,
 )
 from studyos.database.session import SessionLocal
-from studyos.services.problem_attachment_service import ImageUpload, validate_image_upload
+from studyos.services.problem_attachment_service import FORMAT_INFO, ImageUpload, validate_image_upload
 from studyos.storage.attachment_storage import AttachmentStorage
 
 
@@ -130,11 +131,16 @@ class ConversationService:
                     if images is None:
                         if path.stat().st_size != original.file_size:
                             raise ValidationError("无法核对原图。")
+                        # A retry without a new copy must not trust file length alone.
+                        with Image.open(stream) as image:
+                            if image.format not in FORMAT_INFO or FORMAT_INFO[image.format][1] != original.mime_type:
+                                raise ValidationError("无法核对原图。")
+                            image.verify()
                     else:
                         data = images[index].data
                         if original.file_size != len(data) or stream.read(len(data) + 1) != data:
                             raise ValidationError("消息标识与图片不一致。")
-            except OSError:
+            except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
                 raise ValidationError("无法核对原图。") from None
 
     def create_user_message(self, *, conversation_id: int | None, client_message_id: str,

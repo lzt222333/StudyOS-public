@@ -657,3 +657,51 @@ def test_invalid_path_and_query_report_only_field_locations(session_factory, tmp
         assert response.status_code == 422 and marker not in response.text
         assert response.json()["detail"][0]["loc"] == location
     assert not fake.requests and not service.list()
+
+
+@pytest.mark.parametrize("damage", ["header", "checksum"])
+def test_restart_retry_without_images_rejects_same_length_corruption(
+        database_engine, session_factory, tmp_path, damage):
+    first, provider, service = setup(session_factory, tmp_path)
+    provider.error = "timeout"
+    key = uuid4().hex
+    image = picture()
+    raw = base64.b64decode(image["data_base64"])
+    assert send(first, "board", client_message_id=key, images=[image]).status_code == 503
+    chat, = service.list()
+    user, = service.messages(chat.id)[0]
+    folder = tmp_path / "attachments" / "conversations"
+    path, = folder.iterdir()
+    assert path.read_bytes() == raw and len(provider.requests) == 1
+    first.close()
+    database_engine.dispose()
+    damaged = bytearray(raw)
+    offset = 0 if damage == "header" else raw.index(b"IDAT") + 4
+    damaged[offset] ^= 1
+    path.write_bytes(damaged)
+
+    engine = create_sqlite_engine(tmp_path / "studyos_test.db")
+    try:
+        client, fake, reopened = setup(create_session_factory(engine), tmp_path)
+        retry = dict(client_message_id=key, conversation_id=chat.id)
+        rejected = send(client, "board", **retry)
+        assert rejected.status_code == 400
+        assert not fake.requests and path.read_bytes() == damaged
+        assert [m.id for m in reopened.messages(chat.id)[0]] == [user.id]
+
+        # Restore only the test fixture, then repeat with and without the original.
+        path.write_bytes(raw)
+        answer = send(client, "board", **retry).json()
+        again = send(client, "board", **retry, images=[image]).json()
+        assert answer["assistant_message_id"] == again["assistant_message_id"]
+        assert len(fake.requests) == 1 and len(reopened.list()) == 1
+        rows = reopened.messages(chat.id)[0]
+        assert [m.id for m in rows] == [user.id, answer["assistant_message_id"]]
+        attachment, = rows[0].attachments
+        assert attachment.message_id == user.id and not rows[1].attachments
+        assert list(folder.iterdir()) == [path] and path.read_bytes() == raw
+        page = client.get(f"/api/v1/conversations/{chat.id}/messages", headers=HEADERS).json()
+        url = page["messages"][0]["attachments"][0]["url"]
+        assert client.get(url, headers=HEADERS).content == raw
+    finally:
+        engine.dispose()

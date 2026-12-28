@@ -290,6 +290,9 @@ class MinimalActivity : Activity() {
     }
     private fun renderHomeFooter(footer: LinearLayout) {
         footer.removeAllViews()
+        if (connected && !busy && homeFollow() != null) {
+            footer.addView(button("继续上次对话") { resumeHomeFollow() })
+        }
         lastCourse()?.let { c -> footer.addView(button("继续学习 · " + c.name + "  ›") { startCourseChat(c) }) }
         if (busy || restoring || status.isNotBlank()) footer.addView(text(if (busy || restoring) "正在连接…" else status, 12, muted))
     }
@@ -438,7 +441,7 @@ class MinimalActivity : Activity() {
         if (status.isNotBlank()) body.addView(text(status, 13, muted))
         if (pendingId != null && !busy) {
             body.addView(button("重试上一条消息") { pendingQuestion?.let { send(it, true) } })
-            body.addView(button("放弃重试") { forgetRetry(); pendingId = null; pendingQuestion = null; pendingImages = emptyList(); draft.clear(); status = "如服务器已收到消息，可从课程中重新打开对话。"; render() })
+            body.addView(button("放弃重试") { forgetRetry(); pendingId = null; pendingQuestion = null; pendingImages = emptyList(); draft.clear(); status = if (chatCourse == null) "已放弃重试。" else "如服务器已收到消息，可从课程中重新打开对话。"; render() })
         }
         body.space(10)
         if (pendingId == null) composer(body, false)
@@ -732,7 +735,50 @@ class MinimalActivity : Activity() {
             page = "chat"; render()
         }
     }
+    private fun followKey() = slot(null, null)?.plus("_follow")
+    private fun homeFollow() = followKey()?.let { HomeFollow.read(config.restore(it)) }
+
+    private fun resumeHomeFollow() {
+        val saved = homeFollow() ?: return
+        captureDraft()
+        work({
+            val api = api()
+            val chat = api.conversation(saved.session)
+            val history = if (chat.id == saved.session && chat.courseId == null)
+                api.messages(saved.session).messages else emptyList()
+            saved.check(chat, history) to history
+        }) { (state, history) ->
+            if (saved != homeFollow()) return@work
+            if (state == HomeFollow.State.MISMATCH) {
+                render()
+                AlertDialog.Builder(this).setMessage("无法核对原对话，未发送追问。")
+                    .setNegativeButton("保留", null)
+                    .setPositiveButton("放弃重试") { _, _ ->
+                        if (saved == homeFollow()) followKey()?.let { config.persist(it, "") }
+                        render()
+                    }.show()
+                return@work
+            }
+            chatCourse = null; session = saved.session; proposal = null
+            messages = history.toMutableList()
+            page = "chat"
+            if (state == HomeFollow.State.ANSWERED) {
+                followKey()?.let { config.persist(it, "") }
+            } else {
+                pendingQuestion = saved.retry.question
+                pendingId = saved.retry.client
+                pendingImages = emptyList()
+                if (state == HomeFollow.State.UNSENT)
+                    messages.add(StudyMessage(0, "user", saved.retry.question))
+                status = "上次发送未确认，可手动重试。"
+            }
+            render()
+        }
+    }
+
     private fun forgetRetry() {
+        if (chatCourse == null && session != null && homeFollow()?.retry?.client == pendingId)
+            followKey()?.let { config.persist(it, "") }
         currentSlot()?.let { config.persist(it + "_retry", "") }
     }
 
@@ -751,6 +797,14 @@ class MinimalActivity : Activity() {
             } else {
                 config.persist(owner, "")
                 if (page == "home") config.persist(owner + "_retry", "")
+            }
+        }
+        if (!retry && course == null && previousSession != null && imgs.isEmpty()) {
+            val anchor = messages.lastOrNull()
+            if (anchor != null && anchor.role == "assistant" && anchor.id > 0 && homeFollow() == null) {
+                followKey()?.let { key ->
+                    config.persist(key, HomeFollow(previousSession, RetryText(client, question, anchor.id)).encode())
+                }
             }
         }
         if (!retry) messages.add(StudyMessage(0, "user", question, imgs))

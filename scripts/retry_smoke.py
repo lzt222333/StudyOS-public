@@ -24,14 +24,14 @@ def gateway(url):
             turn = self.path == "/api/v1/conversations/turns"
             if turn:
                 ids.append(json.loads(body)["client_message_id"])
-                if len(ids) in (1, 6):
+                if len(ids) in (1, 6, 10):
                     self.send_error(503)
                     return
             assert self.path.startswith("/api/v1/")
             with httpx.Client(trust_env=False, timeout=20) as client:
                 result = client.request(self.command, url + self.path, content=body, headers={
                     "Authorization": self.headers["Authorization"], "Content-Type": "application/json"})
-            if turn and len(ids) in (3, 4, 8) and result.is_success:
+            if turn and len(ids) in (3, 4, 8, 12) and result.is_success:
                 # FastAPI committed. Discard its answer and report a gateway failure.
                 self.send_error(502)
                 return
@@ -134,6 +134,13 @@ def android(api, address, token, ids):
 
 HOME = "HomeQuestion"
 MORE = "HomeFollow"
+RESUME = "继续上次对话"
+
+
+def no_resume():
+    nodes = ui.wait_for("normal home", lambda ns: ns if any(
+        n["content-desc"] == "发送问题" for n in ns) else None)
+    assert all(RESUME not in (n["text"], n["content-desc"]) for n in nodes)
 
 
 def snapshot(api):
@@ -153,6 +160,7 @@ def check_home(api, ids, client=None):
             assert client.post("conversations/turns", json=data).status_code == error
         else:
             click("首页")
+            no_resume()
             ui.enter(HOME)
             click("发送问题")
             pending(HOME)
@@ -176,20 +184,44 @@ def check_home(api, ids, client=None):
         assert messages[0]["content"] == HOME and ui.ANSWER in messages[1]["content"]
         before = after
         print("PASS home manual recovery", error, flush=True)
-    if client:
-        client.post("conversations/turns", json=dict(text=MORE, conversation_id=cid,
-                    client_message_id="home-follow")).raise_for_status()
-    else:
-        ui.enter(MORE)
-        click("发送问题")
-        clean_editor()
-        restart("")
-        clean_editor()
+    for number, (question, error) in enumerate(((MORE, 503), ("LostAnswer", 502))):
+        data = dict(text=question, conversation_id=cid, client_message_id=f"follow-{number}")
+        if client:
+            assert client.post("conversations/turns", json=data).status_code == error
+        else:
+            ui.enter(question)
+            click("发送问题")
+            pending(question)
+            restart("")
+            click(RESUME)
+        if error == 503:
+            if not client:
+                pending(question)
+            assert len(ids) == 10 and snapshot(api) == before
+            if client:
+                client.post("conversations/turns", json=data).raise_for_status()
+            else:
+                click("重试上一条消息")
+                clean_editor()
+            assert len(ids) == 11 and ids[9] == ids[10]
+        elif not client:
+            clean_editor()
+            nodes = ui.wait_for("answered follow-up", lambda ns: ns if any(
+                n["text"] == question for n in ns) else None)
+            labels = [n["text"] for n in nodes]
+            assert labels.count(question) == 1 and "重试上一条消息" not in labels
+            assert sum("流程演示" in v for v in labels[labels.index(question)+1:]) == 1
+            restart("")
+            no_resume()
+            clean_editor()
+        print("PASS home follow-up", error, flush=True)
     final = snapshot(api)
     assert final.keys() == before.keys() and all(final[k] == before[k] for k in before if k != cid)
-    assert final[cid][1][:2] == messages and len(final[cid][1]) == 4
+    assert final[cid][1][:2] == messages and len(final[cid][1]) == 6
     assert final[cid][1][2]["content"] == MORE and ui.ANSWER in final[cid][1][3]["content"]
-    assert len(ids) == 10 and len(set(ids)) == 6 and all(ids)
+    assert final[cid][1][4]["client_message_id"] == ids[11]
+    assert final[cid][1][5]["reply_to_message_id"] == final[cid][1][4]["id"]
+    assert len(ids) == 12 and len(set(ids)) == 7 and all(ids)
     assert ids[5] == ids[6] and ids[7] == ids[8]
     print("PASS separate home sessions, original IDs, explicit follow-up, unchanged course", flush=True)
 
@@ -230,7 +262,7 @@ def control(url, token):
                 ui.adb("reverse", "--remove", port)
         assert len(set(ids[:5])) == 3
         assert ids[0] == ids[1] and ids[3] == ids[4]
-        print("PASS six IDs, ten attempts, six turns", flush=True)
+        print("PASS seven IDs, twelve attempts, seven turns", flush=True)
     return "q"
 
 

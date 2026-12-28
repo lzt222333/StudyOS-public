@@ -76,3 +76,32 @@ internal data class RetryText(val client: String, val question: String, val last
         }
     }
 }
+
+// Stored under the encrypted home slot for this connection generation.
+internal data class HomeFollow(val session: Int, val retry: RetryText) {
+    fun encode() = "$session\n" + retry.encode()
+
+    enum class State { UNSENT, WAITING, ANSWERED, MISMATCH }
+
+    fun check(chat: StudyConversation, history: List<StudyMessage>): State {
+        if (chat.id != session || chat.courseId != null ||
+            history.any { it.conversationId != session }) return State.MISMATCH
+        val anchor = history.indexOfLast { it.id == retry.lastId && it.role == "assistant" }
+        if (anchor < 0) return State.MISMATCH
+        val user = history.singleOrNull { it.clientId == retry.client }
+        if (user == null) return if (anchor == history.lastIndex) State.UNSENT else State.MISMATCH
+        if (user.role != "user" || user.id <= retry.lastId) return State.MISMATCH
+        if (history.any { it.role == "assistant" && it.replyTo == user.id }) return State.ANSWERED
+        return if (history.last() == user) State.WAITING else State.MISMATCH
+    }
+
+    companion object {
+        fun read(value: String): HomeFollow? {
+            val id = value.substringBefore('\n').toIntOrNull() ?: return null
+            val record = value.substringAfter('\n', "")
+            val anchor = record.substringBefore('\n').toIntOrNull() ?: return null
+            if (id <= 0 || anchor <= 0) return null
+            return HomeFollow(id, RetryText.read(record, anchor) ?: return null)
+        }
+    }
+}

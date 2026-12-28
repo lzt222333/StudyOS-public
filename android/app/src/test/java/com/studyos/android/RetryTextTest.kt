@@ -31,4 +31,23 @@ class RetryTextTest {
         assertEquals(first, RetryText.read(first.encode(), 0))
         assertNull(RetryText.read(first.encode(), 1))
     }
+
+    @Test fun followRequiresExactHomeHistoryAndReplyLink() {
+        val saved = HomeFollow(3, RetryText(UUID.randomUUID().toString(), "test\nquestion", 7))
+        assertEquals(saved, HomeFollow.read(saved.encode()))
+        assertNull(HomeFollow.read(saved.copy(session = 0).encode()))
+        val home = StudyConversation(3, "", null, null, null)
+        val anchor = StudyMessage(7, "assistant", "", conversationId = 3)
+        val user = StudyMessage(8, "user", saved.retry.question, conversationId = 3,
+            clientId = saved.retry.client)
+        val reply = StudyMessage(9, "assistant", "", conversationId = 3, replyTo = 8)
+        assertEquals(HomeFollow.State.UNSENT, saved.check(home, listOf(anchor)))
+        assertEquals(HomeFollow.State.WAITING, saved.check(home, listOf(anchor, user)))
+        assertEquals(HomeFollow.State.ANSWERED, saved.check(home, listOf(anchor, user, reply)))
+        assertEquals(HomeFollow.State.MISMATCH, saved.check(home.copy(courseId = 1), listOf(anchor)))
+        assertEquals(HomeFollow.State.MISMATCH, saved.check(home.copy(id = 4), listOf(anchor)))
+        assertEquals(HomeFollow.State.MISMATCH, saved.check(home, listOf(anchor.copy(conversationId = 4))))
+        assertEquals(HomeFollow.State.MISMATCH, saved.check(home, listOf(anchor, user.copy(clientId = "other"))))
+        assertEquals(HomeFollow.State.MISMATCH, saved.check(home, listOf(anchor, user, reply.copy(replyTo = 2))))
+    }
 }

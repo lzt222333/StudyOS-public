@@ -15,7 +15,9 @@ data class StudyConversation(val id: Int, val title: String, val courseId: Int?,
                              val courseName: String?, val activeVisualMessageId: Int?)
 data class StudyCourse(val id: Int, val name: String)
 data class StudyMessage(val id: Int, val role: String, val content: String,
-                        val images: List<StudyImage> = emptyList())
+                        val images: List<StudyImage> = emptyList(),
+                        val conversationId: Int? = null, val clientId: String? = null,
+                        val replyTo: Int? = null)
 data class StudyMessagePage(val messages: List<StudyMessage>, val hasMore: Boolean,
                             val nextBeforeId: Int?)
 enum class ProposalType(val wire: String) {
@@ -151,7 +153,10 @@ class StudyApi(private val server: String, private val token: String) {
                 StudyImage(attachment.getString("filename"), attachment.getString("mime_type"),
                     imageBytes(attachment.optString("thumbnail_url", attachment.getString("url"))))
             }
-            StudyMessage(item.getInt("id"), item.getString("role"), item.getString("content"), images)
+            StudyMessage(item.getInt("id"), item.getString("role"), item.getString("content"), images,
+                item.optNullableInt("conversation_id"), item.optString("client_message_id").takeUnless {
+                    item.isNull("client_message_id")
+                }, item.optNullableInt("reply_to_message_id"))
         }
         return StudyMessagePage(messages, response.getBoolean("has_more"),
             response.optNullableInt("next_before_id"))

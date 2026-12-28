@@ -1,9 +1,103 @@
 name: Manual source smoke
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      trial_read:
+        description: Android 16 reading only (no upload)
+        type: boolean
+        default: false
+      windows_sign:
+        description: Windows signing only (no upload)
+        type: boolean
+        default: false
+      trial_retry:
+        description: Trial retry only (no upload)
+        type: boolean
+        default: false
+      trial_drafts:
+        description: Trial drafts only (no upload)
+        type: boolean
+        default: false
+      trial_upgrade:
+        description: Disposable trial upgrade only (no upload)
+        type: boolean
+        default: false
+      trial_privacy:
+        description: Trial privacy checks only (no upload)
+        type: boolean
+        default: false
+      offline_trial:
+        description: Offline files only with the verified public trial (no build)
+        type: boolean
+        default: false
+      windows_demo:
+        description: Check the Windows USB demo only (no APK build)
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
+  windows-sign:
+    if: inputs.windows_sign
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.12'
+      - name: Check local signing with disposable certificates
+        shell: powershell
+        run: |
+          if ($PSVersionTable.PSVersion.ToString(2) -ne '5.1') { throw "Expected Windows PowerShell 5.1" }
+          Write-Host "Windows PowerShell 5.1"
+          $env:PATH = "$env:JAVA_HOME_21_X64\bin;$env:PATH"
+          python scripts/check_local_signing.py
+          if ($LASTEXITCODE -ne 0) { throw "Signing checks failed" }
+  trial-privacy:
+    if: ${{ inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry && !inputs.windows_sign && !inputs.trial_read }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify public trial manifest and unit tests
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          bash scripts/check_android.sh --privacy
+  windows-demo:
+    if: ${{ inputs.windows_demo && !inputs.offline_trial && !inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry && !inputs.windows_sign && !inputs.trial_read }}
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.12'
+      - name: Exercise the demo from a Unicode path with spaces
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP ('StudyOS ' + [char]0x8BD5 + [char]0x7528)
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Copy-Item scripts,studyos,requirements-demo.txt -Destination $dir -Recurse
+          Set-Location -LiteralPath $dir
+          $env:TEMP = $dir
+          $env:TMP = $dir
+          if (!$PWD.Path.Contains([char]0x8BD5) -or !$PWD.Path.Contains(" ")) { throw "Unicode test path not active" }
+          python -m venv .venv
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe -m pip install -q -r requirements-demo.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe -m scripts.check_demo
+
   smoke:
+    if: ${{ !inputs.windows_demo && !inputs.offline_trial && !inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry && !inputs.windows_sign && !inputs.trial_read }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -21,3 +115,131 @@ jobs:
           for path in files:
               ElementTree.parse(path)
           PY
+
+  trial-upgrade:
+    if: ${{ inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry && !inputs.windows_sign && !inputs.trial_read }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build disposable upgrade pair
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          bash scripts/check_android.sh --upgrade
+      - &emulator
+        name: Exercise the preview on a disposable Android emulator
+        timeout-minutes: 18
+        run: |
+          python3 -m venv "$RUNNER_TEMP/preview"
+          source "$RUNNER_TEMP/preview/bin/activate"
+          python -m pip install --quiet -r requirements.txt
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          test -c /dev/kvm
+          sudo chown "$(id -u)" /dev/kvm
+          image='system-images;android-34;google_apis;x86_64'
+          if [[ "${{ inputs.trial_read }}" == true ]]; then
+            image='system-images;android-36;google_apis;x86_64'
+          fi
+          sdkmanager --install "emulator" "$image" > /dev/null
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/preview-avds"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avd="$ANDROID_AVD_HOME/preview.avd"
+          echo no | avdmanager create avd -n preview -k "$image" -d pixel_5 -p "$avd"
+          test -s "$avd/config.ini"
+          sed -i '/^hw.keyboard[ ]*=/d' "$avd/config.ini"
+          echo 'hw.keyboard=yes' >> "$avd/config.ini"
+          emulator @preview -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -camera-back none -camera-front none > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          export ANDROID_SERIAL=emulator-5554
+          timeout 240 bash -c 'until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do sleep 2; done'
+          adb shell svc power stayon true
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          timeout 60 bash -c 'until adb shell dumpsys user | grep -q RUNNING_UNLOCKED; do sleep 1; done'
+          adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.HOME > /dev/null
+          adb shell settings put secure show_ime_with_hard_keyboard 0
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          if [[ "${{ inputs.trial_read }}" == true ]]; then
+            python -m scripts.read_smoke --trial
+          elif [[ "${{ inputs.trial_retry }}" == true ]]; then
+            python -m scripts.retry_smoke --trial
+          elif [[ "${{ inputs.trial_drafts }}" == true ]]; then
+            python -m scripts.draft_smoke --trial
+          elif [[ "${{ inputs.trial_upgrade }}" == true ]]; then
+            python -m scripts.preview_smoke --trial --upgrade
+          elif [[ "${{ inputs.offline_trial }}" == true ]]; then
+            python -m scripts.offline_smoke
+          else
+            python -m scripts.preview_smoke --coexist
+          fi
+
+  trial-drafts:
+    if: ${{ (inputs.trial_drafts || inputs.trial_retry || inputs.trial_read) && !inputs.windows_sign }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify public trial manifest and unit tests
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          bash scripts/check_android.sh --privacy
+      - *emulator
+  android:
+    if: ${{ !inputs.windows_demo && !inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry && !inputs.windows_sign && !inputs.trial_read }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Fetch only the original trial APK for offline checks
+        if: inputs.offline_trial
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17971973617/zip" > trial.zip
+          echo '6b1b16e6d2f41786ece5920a1bf7918ef55d24c5015d8cee5b79d9e7a07347eb  trial.zip' | sha256sum -c -
+          unzip -p trial.zip app-debug.apk > trial.apk
+          echo 'edf7f7427834e802c7ba324829a7dcfe3cd9d47e0183a73be82a8ee33d72f284  trial.apk' | sha256sum -c -
+      - name: Reuse the verified public proxy while available
+        if: ${{ !inputs.offline_trial && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17970395597/zip" > proxy.zip; then
+            echo 'ebc429d56342d2041778633077e86cb06852ca1a9b8d0b0200098400220b00e1  proxy.zip' | sha256sum -c -
+            unzip -p proxy.zip app-debug.apk > proxy.apk
+            echo 'd03fa9a38cff7838ef5c122b7e32cb667a3d9c8c6b8ef9079865960c158fb884  proxy.apk' | sha256sum -c -
+          fi
+      - name: Build and verify the separate public trial
+        if: ${{ !inputs.offline_trial && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          bash scripts/check_android.sh --trial
+      - *emulator
+      - name: Retain only the verified debug APK for one day
+        if: ${{ !inputs.offline_trial && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: StudyOS-public-trial-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

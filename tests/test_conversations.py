@@ -2,11 +2,15 @@
 
 import base64
 import io
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
-from sqlalchemy import inspect, select
+from sqlalchemy import event, inspect, select
 
 from scripts.migrate_conversations import NEW_TABLES, migrate, table_counts
 from studyos.ai.fake_provider import FakeAIProvider
@@ -305,3 +309,437 @@ def test_foreign_keys_and_delete_behavior(session_factory, tmp_path):
             ConversationMessage.conversation_id == conversation_id)).all() == []
         assert session.scalars(select(ConversationMessageAttachment)).all() == []
         assert session.scalars(select(ConversationInsight)).all() == []
+
+
+def test_partial_second_image_rolls_back_and_can_retry(session_factory, tmp_path, monkeypatch, caplog):
+    client, fake, _ = setup(session_factory, tmp_path)
+    folder = tmp_path / "attachments" / "conversations"
+    original_open = Path.open
+    attempts = 0
+
+    class InterruptedWriter:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.stream.close()
+
+        def write(self, data):
+            self.stream.write(data[:8])
+            raise OSError("synthetic interrupted write")
+
+    def interrupt_second(path, mode="r", *args, **kwargs):
+        nonlocal attempts
+        stream = original_open(path, mode, *args, **kwargs)
+        if path.parent == folder and mode == "xb":
+            attempts += 1
+            if attempts == 2:
+                return InterruptedWriter(stream)
+        return stream
+
+    monkeypatch.setattr(Path, "open", interrupt_second)
+    images = [picture(), picture()]
+    key = uuid4().hex
+    question = "synthetic board comparison"
+    with pytest.raises(OSError, match="synthetic interrupted write"):
+        send(client, question, client_message_id=key, images=images)
+    assert attempts == 2
+    assert not fake.requests
+    with session_factory() as session:
+        for model in (Conversation, ConversationMessage, ConversationMessageAttachment):
+            assert session.scalar(select(model)) is None
+    assert not list(folder.iterdir())
+    assert send(client, question, client_message_id=key, images=images).status_code == 200
+    assert len(fake.requests) == 1
+    assert len(list(folder.iterdir())) == 2
+    for private in (TOKEN, question, images[0]["data_base64"]):
+        assert private not in caplog.text
+
+
+def test_reject_bad_second_image_before_persistence(session_factory, tmp_path, monkeypatch, caplog):
+    from types import SimpleNamespace
+    from studyos.api import application
+    from studyos.services import problem_attachment_service as attachments
+
+    client, fake, _ = setup(session_factory, tmp_path)
+    image = picture()
+    raw = base64.b64decode(image["data_base64"])
+    limits = SimpleNamespace(max_image_mb=len(raw) / (1024 * 1024))
+    monkeypatch.setattr(application, "load_settings", lambda: SimpleNamespace(attachments=limits))
+    monkeypatch.setattr(attachments, "load_settings", lambda: SimpleNamespace(attachments=limits))
+    for invalid in (raw + b"x", raw[:8]):
+        bad = dict(image, data_base64=base64.b64encode(invalid).decode())
+        response = send(client, "synthetic limit check", images=[image, bad])
+        assert response.status_code == 400
+        assert bad["data_base64"] not in caplog.text
+    assert not fake.requests
+    assert not (tmp_path / "attachments").exists()
+    with session_factory() as session:
+        for model in (Conversation, ConversationMessage, ConversationMessageAttachment):
+            assert session.scalar(select(model)) is None
+    assert send(client, "valid", images=[image]).status_code == 200
+    assert TOKEN not in caplog.text
+    assert "synthetic limit check" not in caplog.text
+
+
+def test_exclusive_creation_failure_keeps_existing_file(tmp_path):
+    storage = AttachmentStorage(tmp_path)
+    path = storage.new_conversation_path("png")
+    storage.write(path, b"original")
+    with pytest.raises(FileExistsError):
+        storage.write(path, b"replacement")
+    assert storage.resolve(path).read_bytes() == b"original"
+
+
+def test_simultaneous_retries_after_timeout(session_factory, tmp_path, caplog):
+    course = CourseService(session_factory).create_course("电路基础")
+    client, fake, service = setup(session_factory, tmp_path)
+    key = uuid4().hex
+    question = "synthetic retry question"
+    fake.error = "timeout"
+    assert send(client, question, course_id=course.id, client_message_id=key).status_code == 503
+    conversation, = service.list()
+    assert len(service.messages(conversation.id)[0]) == 1
+    fake.error = None
+    start = Barrier(2, timeout=10)
+
+    def retry():
+        start.wait()
+        return send(client, question, conversation_id=conversation.id, client_message_id=key)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(retry) for _ in range(2)]
+        replies = [future.result() for future in futures]
+    assert all(r.status_code == 200 for r in replies)
+    assert len({r.json()["assistant_message_id"] for r in replies}) == 1
+    assert all(r.json()["conversation_id"] == conversation.id for r in replies)
+    assert len(fake.requests) == 2  # timeout plus one successful call
+    assert [m.role for m in service.messages(conversation.id)[0]] == ["user", "assistant"]
+    assert TOKEN not in caplog.text and question not in caplog.text
+
+
+@pytest.mark.parametrize("same_target", [True, False])
+def test_two_app_instances_racing_on_one_key(session_factory, tmp_path, same_target):
+    course = CourseService(session_factory).create_course("电路基础")
+    apps = [setup(session_factory, tmp_path) for _ in range(2)]
+    targets = [send(client, "same opening", course_id=course.id).json()["conversation_id"]
+               for client, _, _ in apps]
+    assert targets[0] != targets[1]
+    key = uuid4().hex
+    ready = Barrier(2, timeout=10)
+
+    # Both instances must miss the initial lookup before either INSERT.
+    @event.listens_for(session_factory, "before_flush")
+    def synchronize(session, *_):
+        if any(isinstance(row, ConversationMessage) and row.client_message_id == key
+               for row in session.new):
+            ready.wait()
+
+    def submit(index):
+        return send(apps[index][0], "same follow-up", client_message_id=key,
+                    conversation_id=targets[0 if same_target else index])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replies = list(pool.map(submit, range(2)))
+    assert sorted(r.status_code for r in replies) == ([200, 200] if same_target else [200, 400])
+    successful = [r.json() for r in replies if r.status_code == 200]
+    assert len({r["assistant_message_id"] for r in successful}) == 1
+    for index, response in enumerate(replies):
+        if response.status_code == 200:
+            assert response.json()["conversation_id"] == targets[0 if same_target else index]
+    service = apps[0][2]
+    assert sorted(len(service.messages(target)[0]) for target in targets) == [2, 4]
+    calls = sum(len(fake.requests) for _, fake, _ in apps) - 2
+    assert 1 <= calls <= (2 if same_target else 1)
+
+
+def test_home_recovery_needs_fresh_ownership_after_history_read(session_factory, tmp_path):
+    client, fake, service = setup(session_factory, tmp_path)
+    course = CourseService(session_factory).create_course("Synthetic")
+    cid = send(client, "Opening").json()["conversation_id"]
+    path = f"/api/v1/conversations/{cid}"
+    for suffix in ("", "/messages"):
+        assert client.get(path + suffix, headers={"Authorization": "Bearer invalid"}).status_code == 401
+    first = client.get(path, headers=HEADERS).json()
+    assert first["course_id"] is None
+    rows = client.get(path + "/messages", headers=HEADERS).json()["messages"]
+    client.patch(path + "/course", headers=HEADERS, json={"course_id": course.id}).raise_for_status()
+    # The full history still looks like the original home chat after reassignment.
+    assert client.get(path + "/messages", headers=HEADERS).json()["messages"] == rows
+    assert client.get(path, headers=HEADERS).json()["course_id"] == course.id
+    assert len(fake.requests) == 1 and len(service.messages(cid)[0]) == 2
+
+
+@pytest.mark.parametrize("change", ["course", "order", "content", "count", "empty", "missing"])
+def test_first_turn_retry_validates_supplied_scope_and_original_images(
+        session_factory, tmp_path, caplog, change):
+    courses = CourseService(session_factory)
+    a = courses.create_course("Synthetic A")
+    b = courses.create_course("Synthetic B")
+    client, fake, service = setup(session_factory, tmp_path)
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), "black").save(buffer, format="PNG")
+    white = picture()
+    black = dict(white, data_base64=base64.b64encode(buffer.getvalue()).decode())
+    key = uuid4().hex
+    original = dict(course_id=a.id, images=[white, black], client_message_id=key)
+    first = send(client, "compare", **original).json()
+    cid = first["conversation_id"]
+    again = send(client, "compare", **original).json()
+    assert again["assistant_message_id"] == first["assistant_message_id"]
+    assert send(client, "compare", client_message_id=key).status_code == 200
+    changed = dict(original)
+    if change == "course":
+        changed["course_id"] = b.id
+    elif change == "missing":
+        next((tmp_path / "attachments" / "conversations").iterdir()).unlink()
+    else:
+        changed["images"] = {"order": [black, white], "content": [white, white],
+                             "count": [white], "empty": []}[change]
+    rejected = send(client, "compare", **changed)
+    assert rejected.status_code == 400
+    assert len(fake.requests) == 1
+    assert len(service.list()) == 1 and service.get(cid).course_id == a.id
+    assert len(service.messages(cid)[0]) == 2
+    for value in (TOKEN, white["data_base64"], black["data_base64"]):
+        assert value not in rejected.text and value not in caplog.text
+
+
+def test_retry_explicit_conversation_survives_course_move(session_factory, tmp_path):
+    client, fake, service = setup(session_factory, tmp_path)
+    courses = CourseService(session_factory)
+    a, b = (courses.create_course(name) for name in ("A", "B"))
+    key = uuid4().hex
+    first = send(client, "opening", course_id=a.id, client_message_id=key).json()
+    cid = first["conversation_id"]
+    service.update_course(cid, b.id)
+    retry = send(client, "opening", conversation_id=cid, course_id=a.id, client_message_id=key)
+    assert retry.json()["assistant_message_id"] == first["assistant_message_id"]
+    assert service.get(cid).course_id == b.id and len(fake.requests) == 1
+
+
+def test_image_retry_after_timeout_uses_original_only(session_factory, tmp_path):
+    client, fake, service = setup(session_factory, tmp_path)
+    key = uuid4().hex
+    original = dict(client_message_id=key, images=[picture()])
+    fake.error = "timeout"
+    assert send(client, "board", **original).status_code == 503
+    chat, = service.list()
+    fake.error = None
+    assert send(client, "board", client_message_id=key, images=[]).status_code == 400
+    assert len(fake.requests) == 1 and len(service.messages(chat.id)[0]) == 1
+    assert send(client, "board", **original).json()["conversation_id"] == chat.id
+    assert len(fake.requests) == 2 and len(service.messages(chat.id)[0]) == 2
+    assert len(list((tmp_path / "attachments" / "conversations").iterdir())) == 1
+
+
+def test_text_first_retry_does_not_use_new_classroom_as_request_scope(session_factory, tmp_path):
+    from studyos.services.classroom_session_service import ClassroomSessionService
+
+    client, fake, service = setup(session_factory, tmp_path)
+    courses = CourseService(session_factory)
+    a, b = (courses.create_course(name) for name in ("Synthetic A", "Synthetic B"))
+    key = uuid4().hex
+    first = send(client, "opening", course_id=a.id, client_message_id=key).json()
+    ClassroomSessionService(session_factory).start_session(b.id)
+    assert send(client, "opening", course_id=b.id, client_message_id=key).status_code == 400
+    for fields in ({}, {"course_id": a.id}):
+        result = send(client, "opening", client_message_id=key, **fields).json()
+        assert result["assistant_message_id"] == first["assistant_message_id"]
+    assert len(fake.requests) == 1 and len(service.list()) == 1
+
+
+def test_base64_preflight_before_any_decode(session_factory, tmp_path, monkeypatch, caplog):
+    from types import SimpleNamespace
+    from studyos.api import application
+    from studyos.services import problem_attachment_service as attachments
+
+    client, fake, _ = setup(session_factory, tmp_path)
+    image = picture()
+    encoded = image["data_base64"]
+    size = len(base64.b64decode(encoded))
+    settings = SimpleNamespace(attachments=SimpleNamespace(max_image_mb=size / 2**20))
+    monkeypatch.setattr(attachments, "load_settings", lambda: settings)
+    monkeypatch.setattr(application, "load_settings", lambda: settings)
+    decoded_lengths = []
+
+    def observe(value, *, validate):
+        decoded_lengths.append(len(value))
+        return base64.b64decode(value, validate=validate)
+
+    monkeypatch.setattr(application, "base64", SimpleNamespace(b64decode=observe))
+    oversized = base64.b64encode(b"x" * (size + 3)).decode()
+    bad = dict(image, data_base64=oversized)
+    question = "synthetic preflight"
+    response = send(client, question, images=[image, bad])
+    assert response.status_code == 400 and "超过" in response.json()["detail"]
+    assert decoded_lengths == []
+
+    invalid = "bad!data"
+    response = send(client, question, images=[dict(image, data_base64=invalid)])
+    assert response.status_code == 400 and "编码无效" in response.json()["detail"]
+    # Adjacent byte sizes can use the same number of Base64 characters.
+    settings.attachments.max_image_mb = 4 / 2**20
+    small = base64.b64encode(b"12345").decode()
+    response = send(client, question, images=[dict(image, data_base64=small)])
+    assert response.status_code == 400 and "超过" in response.json()["detail"]
+    assert decoded_lengths == [len(invalid), len(small)]
+    assert not fake.requests and not (tmp_path / "attachments").exists()
+    with session_factory() as session:
+        for model in (Conversation, ConversationMessage, ConversationMessageAttachment):
+            assert session.scalar(select(model)) is None
+    for value in (TOKEN, question, encoded, oversized, invalid, small):
+        assert value not in caplog.text
+
+    settings.attachments.max_image_mb = size / 2**20
+    assert send(client, question, images=[image] * 4).status_code == 200
+    assert len(fake.requests) == 1
+    assert decoded_lengths[-4:] == [len(encoded)] * 4
+
+
+@pytest.mark.parametrize("case,status", [
+    ("missing", 422), ("type", 422), ("nested", 422), ("extra", 422),
+    ("json", 422), ("filename", 400), ("encoding", 400), ("absent", 401), ("wrong", 401),
+])
+def test_rejected_turn_keeps_inputs_private(session_factory, tmp_path, caplog, case, status):
+    client, fake, service = setup(session_factory, tmp_path)
+    caplog.set_level("INFO")
+    marker = "synthetic-private-marker"
+    image = dict(picture(), filename=marker + ".png")
+    payload = dict(text=marker, images=[image], client_message_id=uuid4().hex)
+    headers = HEADERS
+    if case == "missing":
+        del payload["client_message_id"]
+    elif case == "type":
+        payload["course_id"] = marker
+    elif case == "nested":
+        payload["active_entity"] = {marker: marker}
+    elif case == "extra":
+        payload[marker] = marker
+    elif case == "filename":
+        image["data_base64"] = base64.b64encode(marker.encode()).decode()
+    elif case == "encoding":
+        image["data_base64"] = marker
+    elif case == "absent":
+        headers = {}
+    elif case == "wrong":
+        headers = {"Authorization": "Bearer " + marker}
+    if case == "json":
+        headers = dict(headers, **{"Content-Type": "application/json"})
+        body = {"content": '{"text":"' + marker + '"'}
+    else:
+        body = {"json": payload}
+    response = client.post("/api/v1/conversations/turns", headers=headers, **body)
+    assert response.status_code == status
+    for value in (marker, image["data_base64"], TOKEN):
+        assert value not in response.text and value not in caplog.text
+    if status == 422:
+        detail = response.json()["detail"][0]
+        assert set(detail) == {"type", "loc", "msg"} and detail["msg"]
+        if case == "missing":
+            assert detail["loc"] == ["body", "client_message_id"]
+    assert not fake.requests and not service.list()
+    assert not (tmp_path / "attachments").exists()
+    assert send(client, "valid", images=[picture()]).status_code == 200
+
+
+def test_invalid_path_and_query_report_only_field_locations(session_factory, tmp_path):
+    client, fake, service = setup(session_factory, tmp_path)
+    marker = "synthetic-parameter-marker"
+    for url, location in (
+        (f"/api/v1/conversations/{marker}", ["path", "conversation_id"]),
+        (f"/api/v1/conversations?course_id={marker}", ["query", "course_id"]),
+    ):
+        response = client.get(url, headers=HEADERS)
+        assert response.status_code == 422 and marker not in response.text
+        assert response.json()["detail"][0]["loc"] == location
+    assert not fake.requests and not service.list()
+
+
+def solid_png(color):
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), color).save(buffer, format="PNG", compress_level=0)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("damage", ["header", "checksum", "replacement"])
+def test_restart_retry_without_images_rejects_same_length_corruption(
+        database_engine, session_factory, tmp_path, damage):
+    first, provider, service = setup(session_factory, tmp_path)
+    provider.error = "timeout"
+    key = uuid4().hex
+    image = picture()
+    raw = solid_png("red")
+    image["data_base64"] = base64.b64encode(raw).decode()
+    assert send(first, "board", client_message_id=key, images=[image]).status_code == 503
+    chat, = service.list()
+    user, = service.messages(chat.id)[0]
+    folder = tmp_path / "attachments" / "conversations"
+    path, = folder.iterdir()
+    assert path.read_bytes() == raw and len(provider.requests) == 1
+    first.close()
+    database_engine.dispose()
+    damaged = bytearray(raw)
+    offset = 0 if damage == "header" else raw.index(b"IDAT") + 4
+    damaged[offset] ^= 1
+    if damage == "replacement":
+        damaged = solid_png("blue")
+        assert damaged != raw and len(damaged) == len(raw)
+    path.write_bytes(damaged)
+
+    engine = create_sqlite_engine(tmp_path / "studyos_test.db")
+    try:
+        client, fake, reopened = setup(create_session_factory(engine), tmp_path)
+        retry = dict(client_message_id=key, conversation_id=chat.id)
+        rejected = send(client, "board", **retry)
+        assert rejected.status_code == 400
+        if damage == "replacement":
+            changed = dict(image, data_base64=base64.b64encode(damaged).decode())
+            assert send(client, "board", **retry, images=[changed]).status_code == 400
+            url = f"/api/v1/conversation-attachments/{user.attachments[0].id}"
+            for suffix in ("", "/thumbnail"):
+                assert client.get(url + suffix, headers=HEADERS).status_code == 400
+        assert not fake.requests and path.read_bytes() == damaged
+        assert [m.id for m in reopened.messages(chat.id)[0]] == [user.id]
+
+        # Restore only the test fixture, then repeat with and without the original.
+        path.write_bytes(raw)
+        answer = send(client, "board", **retry).json()
+        again = send(client, "board", **retry, images=[image]).json()
+        assert answer["assistant_message_id"] == again["assistant_message_id"]
+        assert len(fake.requests) == 1 and len(reopened.list()) == 1
+        rows = reopened.messages(chat.id)[0]
+        assert [m.id for m in rows] == [user.id, answer["assistant_message_id"]]
+        attachment, = rows[0].attachments
+        assert attachment.message_id == user.id and not rows[1].attachments
+        assert list(folder.iterdir()) == [path] and path.read_bytes() == raw
+        page = client.get(f"/api/v1/conversations/{chat.id}/messages", headers=HEADERS).json()
+        url = page["messages"][0]["attachments"][0]["url"]
+        assert client.get(url, headers=HEADERS).content == raw
+    finally:
+        engine.dispose()
+
+
+def test_legacy_conversation_path_is_read_without_backfill(session_factory, tmp_path):
+    client, fake, service = setup(session_factory, tmp_path)
+    image = picture()
+    key = uuid4().hex
+    first = send(client, "legacy", images=[image], client_message_id=key).json()
+    storage = service.storage
+    legacy = storage.new_conversation_path("png")
+    with session_factory() as session:
+        row = session.scalars(select(ConversationMessageAttachment)).one()
+        storage.resolve(row.file_path).rename(storage.resolve(legacy))
+        row.file_path = legacy
+        session.commit()
+    reopened, new_fake, _ = setup(session_factory, tmp_path)
+    for fields in ({}, {"images": [image]}):
+        result = send(reopened, "legacy", client_message_id=key, **fields).json()
+        assert result["assistant_message_id"] == first["assistant_message_id"]
+    assert len(fake.requests) == 1 and not new_fake.requests
+    with session_factory() as session:
+        assert session.scalars(select(ConversationMessageAttachment)).one().file_path == legacy
+    assert storage.resolve(legacy).read_bytes() == base64.b64decode(image["data_base64"])

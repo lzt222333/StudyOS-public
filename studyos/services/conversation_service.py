@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import re
 from collections.abc import Callable, Sequence
 
+from PIL import Image
 from sqlalchemy import exists, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -16,7 +18,7 @@ from studyos.database.models import (
     ConversationMessageAttachment, Course, KnowledgePoint, Problem, utc_now,
 )
 from studyos.database.session import SessionLocal
-from studyos.services.problem_attachment_service import ImageUpload, validate_image_upload
+from studyos.services.problem_attachment_service import FORMAT_INFO, ImageUpload, validate_image_upload
 from studyos.storage.attachment_storage import AttachmentStorage
 
 
@@ -106,14 +108,48 @@ class ConversationService:
         rows, _ = self.messages(conversation_id, limit=limit)
         return rows
 
+    def _validate_retry(self, existing: ConversationMessage, conversation_id: int | None,
+                        text: str, requested_course: int | None,
+                        images: Sequence[ImageUpload] | None) -> None:
+        if existing.role != "user" or (conversation_id is not None and existing.conversation_id != conversation_id):
+            raise ValidationError("消息标识已属于其他对话。")
+        if existing.content != text.strip():
+            raise ValidationError("消息标识与内容不一致。")
+
+        # Only the current assignment is stored. An explicit conversation survives moves.
+        if conversation_id is None and requested_course is not None and (
+                existing.conversation.course_id != requested_course):
+            raise ValidationError("消息标识与课程不一致。")
+
+        # The relationship is ordered by attachment ID, independent of the active visual.
+        originals = existing.attachments
+        if images is not None and len(images) != len(originals):
+            raise ValidationError("消息标识与图片不一致。")
+        for index, original in enumerate(originals):
+            data = self.storage.read_conversation(original.file_path, original.file_size)
+            if images is not None:
+                if data != images[index].data:
+                    raise ValidationError("消息标识与图片不一致。")
+                continue
+            try:
+                with Image.open(io.BytesIO(data)) as image:
+                    if image.format not in FORMAT_INFO or FORMAT_INFO[image.format][1] != original.mime_type:
+                        raise ValidationError("无法核对原图。")
+                    image.verify()
+            except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+                raise ValidationError("无法核对原图。") from None
+
     def create_user_message(self, *, conversation_id: int | None, client_message_id: str,
-                            text: str, uploads: Sequence[ImageUpload],
-                            course_id: int | None = None) -> tuple[Conversation, ConversationMessage]:
+                            text: str, uploads: Sequence[ImageUpload] | None,
+                            course_id: int | None = None,
+                            initial_course_id: int | None = None) -> tuple[Conversation, ConversationMessage]:
         """用户消息先独立提交；Provider 出错也不会丢失。"""
         if not client_message_id or len(client_message_id) > 100:
             raise ValidationError("消息标识无效。")
         if not text.strip() and not uploads:
             raise ValidationError("请输入问题或添加图片。")
+        supplied_images = uploads
+        uploads = uploads or ()
         if len(uploads) > 4:
             raise ValidationError("一次最多提供 4 张图片。")
         validated = [validate_image_upload(upload) for upload in uploads]
@@ -124,16 +160,15 @@ class ConversationService:
                     ConversationMessage.client_message_id == client_message_id
                 ))
                 if existing is not None:
-                    if existing.role != "user" or (conversation_id is not None and existing.conversation_id != conversation_id):
-                        raise ValidationError("消息标识已属于其他对话。")
-                    if existing.content != text.strip():
-                        raise ValidationError("消息标识与内容不一致。")
+                    self._validate_retry(existing, conversation_id, text, course_id, supplied_images)
                     return self._require(session, existing.conversation_id), existing
 
                 if conversation_id is None:
-                    self._check_course(session, course_id)
+                    # Active classroom and inference apply to creation, never to retry identity.
+                    target = initial_course_id if initial_course_id is not None else course_id
+                    self._check_course(session, target)
                     conversation = Conversation(
-                        course_id=course_id, title=conversation_title(text, len(uploads))
+                        course_id=target, title=conversation_title(text, len(uploads))
                     )
                     session.add(conversation)
                     session.flush()
@@ -146,7 +181,7 @@ class ConversationService:
                 session.add(message)
                 session.flush()
                 for upload, (extension, mime) in zip(uploads, validated):
-                    path = self.storage.new_conversation_path(extension)
+                    path = self.storage.new_conversation_path(extension, upload.data)
                     self.storage.write(path, upload.data)
                     written.append(path)
                     session.add(ConversationMessageAttachment(
@@ -166,8 +201,9 @@ class ConversationService:
                 existing = session.scalar(select(ConversationMessage).where(
                     ConversationMessage.client_message_id == client_message_id
                 ))
-                if existing is None or existing.content != text.strip():
+                if existing is None:
                     raise ValidationError("消息标识冲突。")
+                self._validate_retry(existing, conversation_id, text, course_id, supplied_images)
                 return self._require(session, existing.conversation_id), existing
         except Exception:
             for path in written:
@@ -250,7 +286,7 @@ class ConversationService:
             attachments = list(session.scalars(select(ConversationMessageAttachment).where(
                 ConversationMessageAttachment.message_id == message.id
             ).order_by(ConversationMessageAttachment.id)).all())
-            return [(attachment, self.storage.resolve(attachment.file_path).read_bytes())
+            return [(attachment, self.storage.read_conversation(attachment.file_path, attachment.file_size))
                     for attachment in attachments]
 
     def attachment(self, attachment_id: int) -> tuple[ConversationMessageAttachment, bytes]:
@@ -258,7 +294,7 @@ class ConversationService:
             attachment = session.get(ConversationMessageAttachment, attachment_id)
             if attachment is None:
                 raise ValidationError("图片不存在。")
-            return attachment, self.storage.resolve(attachment.file_path).read_bytes()
+            return attachment, self.storage.read_conversation(attachment.file_path, attachment.file_size)
 
     def summary_batch(self, conversation_id: int, recent_limit: int = RECENT_CONTEXT_LIMIT,
                       threshold: int = 12, batch_limit: int = 30

@@ -6,6 +6,9 @@ plugins {
 // Hosted runners create fresh debug keys. Keep the trial install separate from local builds.
 val mobilePreview = providers.gradleProperty("studyosPreview").orNull == "true"
 
+val publicTrial = providers.gradleProperty("studyosPublicTrial").orNull == "true"
+require(!(mobilePreview && publicTrial)) { "Choose one debug identity" }
+
 android {
     namespace = "com.studyos.android"
     compileSdk = 36
@@ -19,9 +22,18 @@ android {
         versionName = "0.2-minimal"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+    if (publicTrial) {
+        sourceSets.getByName("debug") {
+            manifest.srcFile("src/publicTrial/AndroidManifest.xml")
+            res.srcDir("src/publicTrial/res")
+        }
+    }
     buildTypes {
         debug {
-            if (mobilePreview) {
+            if (publicTrial) {
+                applicationIdSuffix = ".publictrial"
+                manifestPlaceholders["studyosLabel"] = "StudyOS 公开试用"
+            } else if (mobilePreview) {
                 applicationIdSuffix = ".preview02r1"
                 manifestPlaceholders["studyosLabel"] = "StudyOS 0.2 R1"
             }
@@ -31,6 +43,18 @@ android {
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     buildFeatures { compose = true; buildConfig = true }
     testOptions { unitTests.isReturnDefaultValues = true }
+}
+
+androidComponents {
+    if (publicTrial) {
+        onVariants(selector().withBuildType("debug")) { variant ->
+            providers.gradleProperty("trialVersionCode").orNull?.let { raw ->
+                val code = raw.toInt()
+                require(code in 1..2100000000)
+                variant.outputs.forEach { it.versionCode.set(code) }
+            }
+        }
+    }
 }
 
 dependencies {

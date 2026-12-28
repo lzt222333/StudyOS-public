@@ -15,7 +15,9 @@ data class StudyConversation(val id: Int, val title: String, val courseId: Int?,
                              val courseName: String?, val activeVisualMessageId: Int?)
 data class StudyCourse(val id: Int, val name: String)
 data class StudyMessage(val id: Int, val role: String, val content: String,
-                        val images: List<StudyImage> = emptyList())
+                        val images: List<StudyImage> = emptyList(),
+                        val conversationId: Int? = null, val clientId: String? = null,
+                        val replyTo: Int? = null)
 data class StudyMessagePage(val messages: List<StudyMessage>, val hasMore: Boolean,
                             val nextBeforeId: Int?)
 enum class ProposalType(val wire: String) {
@@ -131,6 +133,21 @@ class StudyApi(private val server: String, private val token: String) {
     fun conversation(id: Int): StudyConversation =
         parseConversation(request("/api/v1/conversations/$id"))
 
+    // Message rows identify a conversation but do not include its current course.
+    internal fun inspectHomeFollow(saved: HomeFollow): Pair<HomeFollow.State, List<StudyMessage>> {
+        fun home(): StudyConversation? {
+            val data = request("/api/v1/conversations/${saved.session}")
+            if (!data.has("course_id") || !data.isNull("course_id")) return null
+            return parseConversation(data).takeIf { it.id == saved.session }
+        }
+        val mismatch = HomeFollow.State.MISMATCH to emptyList<StudyMessage>()
+        home() ?: return mismatch
+        val history = messages(saved.session).messages
+        val current = home() ?: return mismatch
+        val state = saved.check(current, history)
+        return if (state == HomeFollow.State.MISMATCH) mismatch else state to history
+    }
+
     fun courses(): List<StudyCourse> {
         val values = JSONArray(requestText("/api/v1/courses"))
         return (0 until values.length()).map { value ->
@@ -151,7 +168,10 @@ class StudyApi(private val server: String, private val token: String) {
                 StudyImage(attachment.getString("filename"), attachment.getString("mime_type"),
                     imageBytes(attachment.optString("thumbnail_url", attachment.getString("url"))))
             }
-            StudyMessage(item.getInt("id"), item.getString("role"), item.getString("content"), images)
+            StudyMessage(item.getInt("id"), item.getString("role"), item.getString("content"), images,
+                item.optNullableInt("conversation_id"), item.optString("client_message_id").takeUnless {
+                    item.isNull("client_message_id")
+                }, item.optNullableInt("reply_to_message_id"))
         }
         return StudyMessagePage(messages, response.getBoolean("has_more"),
             response.optNullableInt("next_before_id"))

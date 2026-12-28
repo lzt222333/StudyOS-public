@@ -157,6 +157,11 @@ if __name__ == "__main__":
     mode.add_argument("--port", type=int, default=0, help="0 selects an available loopback port")
     args = parser.parse_args()
     if args.check_usb is not None:
+        # A redirected Windows stream can use a code page without Chinese.
+        try:
+            "预检".encode(sys.stdout.encoding)
+        except UnicodeEncodeError:
+            sys.stdout.reconfigure(encoding="utf-8")
         problem = check_usb(args.check_usb)
         if problem:
             print(problem)

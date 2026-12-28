@@ -101,7 +101,8 @@ class ConversationApplication:
                 conversation_id=request.conversation_id,
                 client_message_id=request.client_message_id,
                 text=request.text or "请帮我看看这张图片。",
-                uploads=uploads, course_id=course_id,
+                uploads=uploads if "images" in request.model_fields_set else None,
+                course_id=request.course_id, initial_course_id=course_id,
             )
             existing = self.conversations.assistant_for(user.id)
             if existing is not None:

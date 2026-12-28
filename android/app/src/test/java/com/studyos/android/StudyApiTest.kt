@@ -107,4 +107,42 @@ class StudyApiTest {
             assertEquals("概率论", updated.courseName)
         }
     }
+
+    @Test fun homeInspectionRequiresExplicitStableOwnershipAndNeverPosts() {
+        val saved = HomeFollow(3, RetryText(java.util.UUID.randomUUID().toString(), "pending", 7))
+        val home = """{"id":3,"title":"demo","course_id":null}"""
+        val history = """{"messages":[{"id":7,"conversation_id":3,"role":"assistant","content":"ok","attachments":[]}],"has_more":false}"""
+        MockWebServer().use { server ->
+            val api = StudyApi(server.url("/").toString(), "synthetic")
+            for (status in listOf(401, 503)) {
+                server.enqueue(MockResponse().setResponseCode(status))
+                try {
+                    api.inspectHomeFollow(saved)
+                    fail("Expected failed inspection")
+                } catch (error: ApiException) {
+                    assertEquals(status, error.status)
+                }
+                assertEquals("GET", server.takeRequest().method)
+            }
+            for (changed in listOf("""{"id":3,"title":"demo"}""",
+                """{"id":4,"title":"demo","course_id":null}""",
+                """{"id":3,"title":"demo","course_id":1}""", home)) {
+                for (body in listOf(home, history, changed)) server.enqueue(MockResponse().setBody(body))
+                val (state, rows) = api.inspectHomeFollow(saved)
+                if (changed == home) {
+                    assertEquals(HomeFollow.State.UNSENT, state)
+                    assertEquals(7, rows.single().id)
+                } else {
+                    assertEquals(HomeFollow.State.MISMATCH, state)
+                    assertTrue(rows.isEmpty())
+                }
+                for (suffix in listOf("", "/messages", "")) {
+                    val request = server.takeRequest()
+                    assertEquals("GET", request.method)
+                    assertEquals("/api/v1/conversations/3$suffix", request.path)
+                }
+            }
+            assertEquals(14, server.requestCount)
+        }
+    }
 }

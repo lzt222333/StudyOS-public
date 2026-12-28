@@ -56,10 +56,36 @@ class MinimalActivity : Activity() {
     private var chatCourse: StudyCourse? = null
     private var messages = mutableListOf<StudyMessage>()
     private var proposal: StudyConfirmation? = null
-    // A null key is the home / unclassified conversation. Drafts stay in process memory.
-    private val drafts = mutableMapOf<StudyCourse?, QuestionDraft>()
-    private fun draftFor(course: StudyCourse?) = drafts.getOrPut(course) { QuestionDraft() }
-    private val draft get() = draftFor(if (page == "chat") chatCourse else null)
+    private val trial by lazy { packageName == "com.studyos.android.minimal.publictrial" }
+    private var knownIdentity = false
+    private val drafts = mutableMapOf<Pair<StudyCourse?, Int?>, QuestionDraft>()
+    private fun slot(course: StudyCourse?, id: Int?) =
+        if (trial && knownIdentity) config.slot(course, id) else null
+    private fun draftFor(course: StudyCourse?, id: Int?) =
+        drafts.getOrPut(course to (if (trial) id else null)) {
+            QuestionDraft().apply {
+                slot(course, id)?.let { owner ->
+                    text = config.restore(owner)
+                    if (course == null && id == null && text.isEmpty()) {
+                        RetryText.read(config.restore(owner + "_retry"), 0)?.let { restoreHome(it) }
+                    }
+                }
+            }
+        }
+    private val draft get() = if (page == "chat") draftFor(chatCourse, session) else draftFor(null, null)
+    private fun currentSlot() = if (page == "chat") slot(chatCourse, session) else slot(null, null)
+
+    private val timer = android.os.Handler(android.os.Looper.getMainLooper())
+    private var pendingSave: Runnable? = null
+    private fun flushText() {
+        pendingSave?.let { timer.removeCallbacks(it); it.run() }
+    }
+
+    override fun onPause() {
+        flushText()
+        super.onPause()
+    }
+
     private var pendingId: String? = null
     private var pendingQuestion: String? = null
     private var pendingImages = emptyList<StudyImage>()
@@ -81,7 +107,7 @@ class MinimalActivity : Activity() {
         val server: String, val token: String?, val connected: Boolean,
         val courses: List<StudyCourse>, val page: String, val chosen: StudyCourse?,
         val course: StudyCourse?, val session: Int?, val messages: List<StudyMessage>,
-        val proposal: StudyConfirmation?, val drafts: Map<StudyCourse?, QuestionDraft>
+        val proposal: StudyConfirmation?, val drafts: Map<Pair<StudyCourse?, Int?>, QuestionDraft>
     ) : android.os.Binder()
 
     private var pickingImage = false
@@ -101,6 +127,7 @@ class MinimalActivity : Activity() {
         config = ServerConfig(this)
         val server = config.server()
         val token = config.token()
+        knownIdentity = !token.isNullOrBlank()
         val picker = savedInstanceState?.getBinder("imagePicker") as? PickerReturn
         if (picker != null && picker.server == server && picker.token == token) {
             pickingImage = true
@@ -169,7 +196,10 @@ class MinimalActivity : Activity() {
     private fun lastCourse() = courseList().firstOrNull { it.name == prefs.getString("last_course", "") }
     private fun rememberCourse(c: StudyCourse) { prefs.edit().putString("last_course", c.name).apply() }
     private fun select(c: StudyCourse) { chosen = c; rememberCourse(c); go("course") }
-    private fun captureDraft() { if ((page == "home" || page == "chat") && ::prompt.isInitialized) draft.text = prompt.text.toString() }
+    private fun captureDraft() {
+        flushText()
+        if ((page == "home" || page == "chat") && ::prompt.isInitialized) draft.text = prompt.text.toString()
+    }
     private fun go(p: String) {
         if (busy) return
         if (pendingId != null && p != "chat") { toast("请先重试当前消息"); return }
@@ -260,6 +290,9 @@ class MinimalActivity : Activity() {
     }
     private fun renderHomeFooter(footer: LinearLayout) {
         footer.removeAllViews()
+        if (HomeFollow.available(connected, busy) { homeFollow() }) {
+            footer.addView(button("继续上次对话") { resumeHomeFollow() })
+        }
         lastCourse()?.let { c -> footer.addView(button("继续学习 · " + c.name + "  ›") { startCourseChat(c) }) }
         if (busy || restoring || status.isNotBlank()) footer.addView(text(if (busy || restoring) "正在连接…" else status, 12, muted))
     }
@@ -343,7 +376,26 @@ class MinimalActivity : Activity() {
         tools.addView(submit)
         sendButton = submit
         updateSendState()
-        prompt.doAfterTextChanged { updateSendState() }
+        val editor = prompt
+        val owner = currentSlot()
+        val model = draft
+        prompt.doAfterTextChanged {
+            if (editor !== prompt) return@doAfterTextChanged
+            updateSendState()
+            if (home && owner != null && model.detachHomeRetry()) {
+                config.persist(owner + "_retry", "")
+            }
+            if (trial) model.text = editor.text.toString()
+            if (owner != null) {
+                pendingSave?.let { timer.removeCallbacks(it) }
+                val save = Runnable {
+                    pendingSave = null
+                    config.persist(owner, model.text)
+                }
+                pendingSave = save
+                if (model.text.isBlank()) save.run() else timer.postDelayed(save, 300)
+            }
+        }
         panel.addView(tools)
     }
 
@@ -389,7 +441,7 @@ class MinimalActivity : Activity() {
         if (status.isNotBlank()) body.addView(text(status, 13, muted))
         if (pendingId != null && !busy) {
             body.addView(button("重试上一条消息") { pendingQuestion?.let { send(it, true) } })
-            body.addView(button("放弃重试") { pendingId = null; pendingQuestion = null; pendingImages = emptyList(); draft.clear(); status = "如服务器已收到消息，可从课程中重新打开对话。"; render() })
+            body.addView(button("放弃重试") { forgetRetry(); pendingId = null; pendingQuestion = null; pendingImages = emptyList(); draft.clear(); status = if (chatCourse == null) "已放弃重试。" else "如服务器已收到消息，可从课程中重新打开对话。"; render() })
         }
         body.space(10)
         if (pendingId == null) composer(body, false)
@@ -615,12 +667,13 @@ class MinimalActivity : Activity() {
         val switching = previousServer.isNotBlank() && (previousServer != s || config.token() != t)
         work({
             val courses = fetchCourses(s, t)
-            config.save(s, t); courses
+            config.save(s, t, trial && (switching || previousServer.isBlank())); courses
         }, failed = { error ->
             status = connectionHint(error)
             render()
             onFailure?.invoke(error) ?: toast(status)
         }) { courses ->
+            knownIdentity = true
             if (switching) {
                 drafts.clear(); messages.clear(); session = null; proposal = null
                 chatCourse = null; chosen = null; page = "home"
@@ -638,10 +691,6 @@ class MinimalActivity : Activity() {
         val mapped = remoteCourses.firstOrNull { it.id == c.id && it.name == c.name }
             ?: remoteCourses.singleOrNull { it.name == c.name }
         if (mapped == null) { toast("请先在服务器确认同名课程"); return }
-        val target = draftFor(mapped)
-        if (picture != null && target.images.size >= QuestionDraft.MAX_IMAGES) {
-            toast("一次最多附加四张图片，请先在对话里移除一张"); return
-        }
         // Keep the current screen and draft intact until both the image and history are ready.
         work({
             val image = picture?.let { file ->
@@ -656,23 +705,107 @@ class MinimalActivity : Activity() {
             val history = recent?.let { api.messages(it.id).messages }.orEmpty()
             Triple(recent?.id, history, image)
         }) { (id, history, image) ->
+            // A newly created remote session supersedes an uncertain first turn.
+            if (id != null) slot(mapped, null)?.let { config.persist(it + "_retry", "") }
+            val saved = slot(mapped, id)?.let { owner ->
+                val key = owner + "_retry"
+                val record = config.restore(key)
+                val retry = RetryText.read(record, history.lastOrNull()?.id ?: 0)
+                if (record.isNotEmpty() && retry == null) config.persist(key, "")
+                retry
+            }
+            if (saved != null) {
+                pendingQuestion = saved.question
+                pendingId = saved.client
+                pendingImages = emptyList()
+                status = "上次发送未确认，可手动重试。"
+                messages = history.toMutableList()
+                messages.add(StudyMessage(0, "user", saved.question, emptyList()))
+                rememberCourse(mapped); chosen = mapped; chatCourse = mapped
+                session = id; proposal = null; page = "chat"
+                render()
+                if (image != null) toast("请先处理上次提问，再添加图片")
+                return@work
+            }
             if (image != null) {
-                try { target.add(image) } catch (e: DraftError) { toast(e.message.orEmpty()) }
+                try { draftFor(mapped, id).add(image) } catch (e: DraftError) { toast(e.message.orEmpty()); render(); return@work }
             }
             rememberCourse(mapped); chosen = mapped; chatCourse = mapped
             session = id; messages = history.toMutableList(); proposal = null
             page = "chat"; render()
         }
     }
+    private fun followKey() = slot(null, null)?.plus("_follow")
+    private fun homeFollow() = followKey()?.let { HomeFollow.read(config.restore(it)) }
+
+    private fun resumeHomeFollow() {
+        val saved = homeFollow() ?: return
+        captureDraft()
+        work({ api().inspectHomeFollow(saved) }) { (state, history) ->
+            if (saved != homeFollow()) return@work
+            if (state == HomeFollow.State.MISMATCH) {
+                render()
+                AlertDialog.Builder(this).setMessage("无法核对原对话，未发送追问。")
+                    .setNegativeButton("保留", null)
+                    .setPositiveButton("放弃重试") { _, _ ->
+                        if (saved == homeFollow()) followKey()?.let { config.persist(it, "") }
+                        render()
+                    }.show()
+                return@work
+            }
+            chatCourse = null; session = saved.session; proposal = null
+            messages = history.toMutableList()
+            page = "chat"
+            if (state == HomeFollow.State.ANSWERED) {
+                followKey()?.let { config.persist(it, "") }
+            } else {
+                pendingQuestion = saved.retry.question
+                pendingId = saved.retry.client
+                pendingImages = emptyList()
+                if (state == HomeFollow.State.UNSENT)
+                    messages.add(StudyMessage(0, "user", saved.retry.question))
+                status = "上次发送未确认，可手动重试。"
+            }
+            render()
+        }
+    }
+
+    private fun forgetRetry() {
+        if (chatCourse == null && homeFollow()?.matches(session, pendingId) == true)
+            followKey()?.let { config.persist(it, "") }
+        currentSlot()?.let { config.persist(it + "_retry", "") }
+    }
+
     private fun send(question: String, retry: Boolean) {
         if (busy) return
-        val client = if (retry) pendingId ?: return else UUID.randomUUID().toString()
+        // Only the unchanged, manually submitted home first turn reuses its UUID.
+        val recovered = if (page == "home") draft.homeClient() else null
+        val client = if (retry) pendingId ?: return else recovered ?: UUID.randomUUID().toString()
         val imgs = if (retry) pendingImages else draft.images.toList()
         val previousSession = session; val course = chatCourse?.id
+        flushText()
+        if (!retry) currentSlot()?.let { owner ->
+            if ((course != null || page == "home") && imgs.isEmpty()) {
+                val record = RetryText(client, question, messages.lastOrNull()?.id ?: 0)
+                config.persist(owner + "_retry", record.encode(), replace = owner)
+            } else {
+                config.persist(owner, "")
+                if (page == "home") config.persist(owner + "_retry", "")
+            }
+        }
+        if (!retry && course == null && previousSession != null && imgs.isEmpty()) {
+            val anchor = messages.lastOrNull()
+            if (anchor != null && anchor.role == "assistant" && anchor.id > 0 && homeFollow() == null) {
+                followKey()?.let { key ->
+                    config.persist(key, HomeFollow(previousSession, RetryText(client, question, anchor.id)).encode())
+                }
+            }
+        }
         if (!retry) messages.add(StudyMessage(0, "user", question, imgs))
         pendingId = client; pendingQuestion = question; pendingImages = imgs; draft.clear(); page = "chat"
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(shell.windowToken, 0)
         work({ api().turn(question, imgs, previousSession, client, course, null) }) { response ->
+            forgetRetry()
             session = response.conversationId ?: session
             messages.add(StudyMessage(response.assistantMessageId ?: 0, "assistant", response.message))
             proposal = response.confirmation; pendingId = null; pendingQuestion = null; pendingImages = emptyList()

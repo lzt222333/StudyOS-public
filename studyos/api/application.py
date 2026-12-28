@@ -17,7 +17,8 @@ from studyos.ai.context import ContextBuilder
 from studyos.ai.provider import AIError, AIProvider
 from studyos.ai.types import AIRequest, AIImage
 from studyos.ai.workflows import ask_studyos, summarize_classroom
-from studyos.core.exceptions import ValidationError
+from studyos.core.config import load_settings
+from studyos.core.exceptions import AttachmentValidationError, ValidationError
 from studyos.services.classroom_session_service import ClassroomSessionService
 from studyos.services.course_service import CourseService
 from studyos.services.conversation_service import ConversationService
@@ -85,14 +86,23 @@ class ProposalStore:
 def decode_images(inputs: list[ImageInput]) -> list[ImageUpload]:
     if len(inputs) > 4:
         raise ValidationError("一次最多提供 4 张图片。")
+    if not inputs:
+        return []
+    settings = load_settings().attachments
+    # Check the entire batch before allocating any decoded buffers. Padding
+    # still makes the decoded byte check in validate_image_upload necessary.
+    max_bytes = settings.max_image_mb * 1024 * 1024
+    max_chars = 4 * ((max_bytes + 2) // 3)
+    if any(len(image.data_base64) > max_chars for image in inputs):
+        raise AttachmentValidationError(f"图片超过 {settings.max_image_mb} MB。")
     uploads = []
-    for image in inputs:
+    for index, image in enumerate(inputs, start=1):
         try:
             data = base64.b64decode(image.data_base64, validate=True)
         except (ValueError, binascii.Error) as error:
             raise ValidationError("图片编码无效。") from error
         upload = ImageUpload(image.filename, image.content_type, data)
-        validate_image_upload(upload)
+        validate_image_upload(upload, settings, display_name=f"第 {index} 张图片")
         uploads.append(upload)
     return uploads
 

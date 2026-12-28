@@ -1,5 +1,6 @@
 """题目图片的路径、读写与清理。"""
 
+import hashlib
 import logging
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
@@ -21,11 +22,29 @@ class AttachmentStorage:
             raise ValidationError("不支持的图片格式。")
         return f"problems/{uuid4().hex}.{extension}"
 
-    def new_conversation_path(self, extension: str) -> str:
+    def new_conversation_path(self, extension: str, data: bytes | None = None) -> str:
         """为聊天原图生成独立的随机路径。"""
         if extension not in {"png", "jpg", "webp"}:
             raise ValidationError("不支持的图片格式。")
-        return f"conversations/{uuid4().hex}.{extension}"
+        # The database already stores this private path. Legacy UUIDs stay unchanged.
+        name = uuid4().hex
+        if data is not None:
+            name += ".sha256-" + hashlib.sha256(data).hexdigest()
+        return f"conversations/{name}.{extension}"
+
+    def read_conversation(self, relative_path: str, size: int) -> bytes:
+        path = self.resolve(relative_path)
+        try:
+            if size <= 0 or path.stat().st_size != size:
+                raise ValidationError("无法核对原图。")
+            with path.open("rb") as stream:
+                data = stream.read(size + 1)
+        except OSError:
+            raise ValidationError("无法核对原图。") from None
+        _, tagged, expected = PurePosixPath(relative_path).stem.partition(".sha256-")
+        if len(data) != size or (tagged and hashlib.sha256(data).hexdigest() != expected):
+            raise ValidationError("无法核对原图。")
+        return data
 
     def resolve(self, relative_path: str) -> Path:
         """拒绝绝对路径、路径穿越和非题目目录。"""

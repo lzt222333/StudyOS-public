@@ -659,14 +659,21 @@ def test_invalid_path_and_query_report_only_field_locations(session_factory, tmp
     assert not fake.requests and not service.list()
 
 
-@pytest.mark.parametrize("damage", ["header", "checksum"])
+def solid_png(color):
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), color).save(buffer, format="PNG", compress_level=0)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("damage", ["header", "checksum", "replacement"])
 def test_restart_retry_without_images_rejects_same_length_corruption(
         database_engine, session_factory, tmp_path, damage):
     first, provider, service = setup(session_factory, tmp_path)
     provider.error = "timeout"
     key = uuid4().hex
     image = picture()
-    raw = base64.b64decode(image["data_base64"])
+    raw = solid_png("red")
+    image["data_base64"] = base64.b64encode(raw).decode()
     assert send(first, "board", client_message_id=key, images=[image]).status_code == 503
     chat, = service.list()
     user, = service.messages(chat.id)[0]
@@ -678,6 +685,9 @@ def test_restart_retry_without_images_rejects_same_length_corruption(
     damaged = bytearray(raw)
     offset = 0 if damage == "header" else raw.index(b"IDAT") + 4
     damaged[offset] ^= 1
+    if damage == "replacement":
+        damaged = solid_png("blue")
+        assert damaged != raw and len(damaged) == len(raw)
     path.write_bytes(damaged)
 
     engine = create_sqlite_engine(tmp_path / "studyos_test.db")
@@ -686,6 +696,12 @@ def test_restart_retry_without_images_rejects_same_length_corruption(
         retry = dict(client_message_id=key, conversation_id=chat.id)
         rejected = send(client, "board", **retry)
         assert rejected.status_code == 400
+        if damage == "replacement":
+            changed = dict(image, data_base64=base64.b64encode(damaged).decode())
+            assert send(client, "board", **retry, images=[changed]).status_code == 400
+            url = f"/api/v1/conversation-attachments/{user.attachments[0].id}"
+            for suffix in ("", "/thumbnail"):
+                assert client.get(url + suffix, headers=HEADERS).status_code == 400
         assert not fake.requests and path.read_bytes() == damaged
         assert [m.id for m in reopened.messages(chat.id)[0]] == [user.id]
 
@@ -705,3 +721,25 @@ def test_restart_retry_without_images_rejects_same_length_corruption(
         assert client.get(url, headers=HEADERS).content == raw
     finally:
         engine.dispose()
+
+
+def test_legacy_conversation_path_is_read_without_backfill(session_factory, tmp_path):
+    client, fake, service = setup(session_factory, tmp_path)
+    image = picture()
+    key = uuid4().hex
+    first = send(client, "legacy", images=[image], client_message_id=key).json()
+    storage = service.storage
+    legacy = storage.new_conversation_path("png")
+    with session_factory() as session:
+        row = session.scalars(select(ConversationMessageAttachment)).one()
+        storage.resolve(row.file_path).rename(storage.resolve(legacy))
+        row.file_path = legacy
+        session.commit()
+    reopened, new_fake, _ = setup(session_factory, tmp_path)
+    for fields in ({}, {"images": [image]}):
+        result = send(reopened, "legacy", client_message_id=key, **fields).json()
+        assert result["assistant_message_id"] == first["assistant_message_id"]
+    assert len(fake.requests) == 1 and not new_fake.requests
+    with session_factory() as session:
+        assert session.scalars(select(ConversationMessageAttachment)).one().file_path == legacy
+    assert storage.resolve(legacy).read_bytes() == base64.b64decode(image["data_base64"])

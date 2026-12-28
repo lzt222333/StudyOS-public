@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import re
 from collections.abc import Callable, Sequence
 
@@ -125,21 +126,16 @@ class ConversationService:
         if images is not None and len(images) != len(originals):
             raise ValidationError("消息标识与图片不一致。")
         for index, original in enumerate(originals):
+            data = self.storage.read_conversation(original.file_path, original.file_size)
+            if images is not None:
+                if data != images[index].data:
+                    raise ValidationError("消息标识与图片不一致。")
+                continue
             try:
-                path = self.storage.resolve(original.file_path)
-                with path.open("rb") as stream:
-                    if images is None:
-                        if path.stat().st_size != original.file_size:
-                            raise ValidationError("无法核对原图。")
-                        # A retry without a new copy must not trust file length alone.
-                        with Image.open(stream) as image:
-                            if image.format not in FORMAT_INFO or FORMAT_INFO[image.format][1] != original.mime_type:
-                                raise ValidationError("无法核对原图。")
-                            image.verify()
-                    else:
-                        data = images[index].data
-                        if original.file_size != len(data) or stream.read(len(data) + 1) != data:
-                            raise ValidationError("消息标识与图片不一致。")
+                with Image.open(io.BytesIO(data)) as image:
+                    if image.format not in FORMAT_INFO or FORMAT_INFO[image.format][1] != original.mime_type:
+                        raise ValidationError("无法核对原图。")
+                    image.verify()
             except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
                 raise ValidationError("无法核对原图。") from None
 
@@ -185,7 +181,7 @@ class ConversationService:
                 session.add(message)
                 session.flush()
                 for upload, (extension, mime) in zip(uploads, validated):
-                    path = self.storage.new_conversation_path(extension)
+                    path = self.storage.new_conversation_path(extension, upload.data)
                     self.storage.write(path, upload.data)
                     written.append(path)
                     session.add(ConversationMessageAttachment(
@@ -290,7 +286,7 @@ class ConversationService:
             attachments = list(session.scalars(select(ConversationMessageAttachment).where(
                 ConversationMessageAttachment.message_id == message.id
             ).order_by(ConversationMessageAttachment.id)).all())
-            return [(attachment, self.storage.resolve(attachment.file_path).read_bytes())
+            return [(attachment, self.storage.read_conversation(attachment.file_path, attachment.file_size))
                     for attachment in attachments]
 
     def attachment(self, attachment_id: int) -> tuple[ConversationMessageAttachment, bytes]:
@@ -298,7 +294,7 @@ class ConversationService:
             attachment = session.get(ConversationMessageAttachment, attachment_id)
             if attachment is None:
                 raise ValidationError("图片不存在。")
-            return attachment, self.storage.resolve(attachment.file_path).read_bytes()
+            return attachment, self.storage.read_conversation(attachment.file_path, attachment.file_size)
 
     def summary_batch(self, conversation_id: int, recent_limit: int = RECENT_CONTEXT_LIMIT,
                       threshold: int = 12, batch_limit: int = 30

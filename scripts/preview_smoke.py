@@ -153,19 +153,32 @@ def picker_target(matches, name):
     return candidates[0] if len(candidates) == 1 else None
 
 
-def pick_download(name, action="＋ 添加"):
+def clipped(node, viewport):
+    x, y, r, b = map(int, re.findall(r"-?\d+", node["bounds"]))
+    left, top, right, bottom = viewport
+    x, y, r, b = max(left, x), max(top, y), min(right, r), min(bottom, b)
+    if r-x >= 16 and b-y >= 16:
+        return dict(node, bounds=f"[{x},{y}][{r},{b}]")
+
+
+def pick_download(name, action="＋ 添加", viewport=None):
     tap(find(action))
     stem = Path(name).stem
 
     def locate(nodes):
         documents = [n for n in nodes if "documentsui" in n["package"]]
         matches = [n for n in documents if any(stem in n[k] for k in ("text", "content-desc"))]
+        if viewport:
+            state["geometry"] = [(n["bounds"], n["clickable"], "preview" in
+                                  (n["resource-id"] + n["content-desc"]).lower()) for n in matches]
+            matches = [c for n in matches if (c := clipped(n, viewport))]
         state.update(visible=len(documents), matching=len(matches),
                      recent=any(n["text"] == "Recent" for n in documents),
                      titles=sum(n.get("resource-id", "").endswith(":id/title") for n in documents))
         target = picker_target(matches, name) if action == "添加图片" else next(
             (n for n in matches if n["enabled"] == "true"), None)
         if target:
+            state["target"] = target["bounds"]
             state.update(title=target.get("resource-id", "").endswith(":id/title"),
                          text=stem in target["text"], description=stem in target["content-desc"])
             return target

@@ -88,22 +88,41 @@ def exercise(api, url, token):
         course(ui.COURSE, "")
         ui.enter(ui.FIRST)
         editor(ui.FIRST)
-        ui.pick_download(ui.BOARD, "添加图片")
-        ui.find("移除 ", True)
+        image = True
+        try:
+            # Keep the tap inside the visible document and away from system bars.
+            ui.pick_download(ui.BOARD, "添加图片", (8, 112, 632, 1320))
+            ui.find("移除 ", True)
+        except TimeoutError:
+            image = False
+            print("Image path incomplete. Starting independent text check.", flush=True)
+            assert api.get("conversations").json() == []
+            restart("")
+            click("课程")
+            click(ui.COURSE)
+            click("继续学习")
+            field = ui.wait_for("course editor", lambda ns: next(
+                (n for n in ns if n["class"] == "android.widget.EditText"), None))
+            if field["text"] != ui.FIRST:
+                editor("")
+                ui.enter(ui.FIRST)
         editor(ui.FIRST)
         assert api.get("conversations").json() == []
         send = ui.find("发送问题")
         x, y, r, b = bounds(send)
         assert 0 <= x < r <= 640 and 0 <= y < b <= 1440
-        print("PASS picker and question retained, send bounds", bounds(send), flush=True)
+        print("PASS question retained, image:", image, "send bounds", bounds(send), flush=True)
         ui.tap(send)
+        ui.wait_for("answer received", lambda ns: visible(ns, ui.ANSWER))
+        cid = ui.verify(api, 1, with_image=image)
+        print("PASS manual send, one pair, exact PNG:", image, flush=True)
         read()
-        cid = ui.verify(api, 1)
         restart("")
         ui.tap(ui.find("继续学习 · " + ui.COURSE, True))
         read()
-        ui.verify(api, 1, cid)
-        print("PASS force-stop, course, same thread, one pair, exact PNG", flush=True)
+        ui.verify(api, 1, cid, with_image=image)
+        print("PASS force-stop, course, same thread, one pair, exact PNG:", image, flush=True)
+        assert image, "Text passed. System image attachment remains unverified."
     finally:
         ui.adb("reverse", "--remove", port)
 

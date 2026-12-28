@@ -35,15 +35,16 @@ class ImageUpload:
 
 
 def validate_image_upload(upload: ImageUpload,
-                          settings: AttachmentSettings | None = None) -> tuple[str, str]:
+                          settings: AttachmentSettings | None = None, *,
+                          display_name: str | None = None) -> tuple[str, str]:
     """纯内存验证图片，可供正式附件和临时 AI 输入共用。"""
     settings = settings or load_settings().attachments
-    name = upload.filename or "未命名文件"
+    name = display_name or upload.filename or "未命名文件"
     if not isinstance(upload.data, bytes) or not upload.data:
         raise AttachmentValidationError(f"{name}：图片为空。")
     if len(upload.data) > settings.max_image_mb * 1024 * 1024:
         raise AttachmentValidationError(f"{name}：图片超过 {settings.max_image_mb} MB。")
-    suffix = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    suffix = upload.filename.rsplit(".", 1)[-1].lower() if "." in (upload.filename or "") else ""
     expected = EXTENSIONS.get(suffix)
     if upload.filename and expected is None:
         raise AttachmentValidationError(f"{name}：只支持 PNG、JPEG 和 WEBP。")

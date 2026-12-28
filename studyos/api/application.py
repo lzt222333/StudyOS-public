@@ -96,13 +96,13 @@ def decode_images(inputs: list[ImageInput]) -> list[ImageUpload]:
     if any(len(image.data_base64) > max_chars for image in inputs):
         raise AttachmentValidationError(f"图片超过 {settings.max_image_mb} MB。")
     uploads = []
-    for image in inputs:
+    for index, image in enumerate(inputs, start=1):
         try:
             data = base64.b64decode(image.data_base64, validate=True)
         except (ValueError, binascii.Error) as error:
             raise ValidationError("图片编码无效。") from error
         upload = ImageUpload(image.filename, image.content_type, data)
-        validate_image_upload(upload, settings)
+        validate_image_upload(upload, settings, display_name=f"第 {index} 张图片")
         uploads.append(upload)
     return uploads
 

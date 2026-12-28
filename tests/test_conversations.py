@@ -598,3 +598,62 @@ def test_base64_preflight_before_any_decode(session_factory, tmp_path, monkeypat
     assert send(client, question, images=[image] * 4).status_code == 200
     assert len(fake.requests) == 1
     assert decoded_lengths[-4:] == [len(encoded)] * 4
+
+
+@pytest.mark.parametrize("case,status", [
+    ("missing", 422), ("type", 422), ("nested", 422), ("extra", 422),
+    ("json", 422), ("filename", 400), ("encoding", 400), ("absent", 401), ("wrong", 401),
+])
+def test_rejected_turn_keeps_inputs_private(session_factory, tmp_path, caplog, case, status):
+    client, fake, service = setup(session_factory, tmp_path)
+    caplog.set_level("INFO")
+    marker = "synthetic-private-marker"
+    image = dict(picture(), filename=marker + ".png")
+    payload = dict(text=marker, images=[image], client_message_id=uuid4().hex)
+    headers = HEADERS
+    if case == "missing":
+        del payload["client_message_id"]
+    elif case == "type":
+        payload["course_id"] = marker
+    elif case == "nested":
+        payload["active_entity"] = {marker: marker}
+    elif case == "extra":
+        payload[marker] = marker
+    elif case == "filename":
+        image["data_base64"] = base64.b64encode(marker.encode()).decode()
+    elif case == "encoding":
+        image["data_base64"] = marker
+    elif case == "absent":
+        headers = {}
+    elif case == "wrong":
+        headers = {"Authorization": "Bearer " + marker}
+    if case == "json":
+        headers = dict(headers, **{"Content-Type": "application/json"})
+        body = {"content": '{"text":"' + marker + '"'}
+    else:
+        body = {"json": payload}
+    response = client.post("/api/v1/conversations/turns", headers=headers, **body)
+    assert response.status_code == status
+    for value in (marker, image["data_base64"], TOKEN):
+        assert value not in response.text and value not in caplog.text
+    if status == 422:
+        detail = response.json()["detail"][0]
+        assert set(detail) == {"type", "loc", "msg"} and detail["msg"]
+        if case == "missing":
+            assert detail["loc"] == ["body", "client_message_id"]
+    assert not fake.requests and not service.list()
+    assert not (tmp_path / "attachments").exists()
+    assert send(client, "valid", images=[picture()]).status_code == 200
+
+
+def test_invalid_path_and_query_report_only_field_locations(session_factory, tmp_path):
+    client, fake, service = setup(session_factory, tmp_path)
+    marker = "synthetic-parameter-marker"
+    for url, location in (
+        (f"/api/v1/conversations/{marker}", ["path", "conversation_id"]),
+        (f"/api/v1/conversations?course_id={marker}", ["query", "course_id"]),
+    ):
+        response = client.get(url, headers=HEADERS)
+        assert response.status_code == 422 and marker not in response.text
+        assert response.json()["detail"][0]["loc"] == location
+    assert not fake.requests and not service.list()

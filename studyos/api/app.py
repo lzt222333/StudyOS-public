@@ -7,6 +7,7 @@ import os
 from collections.abc import Callable
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from PIL import Image, ImageOps
 from sqlalchemy.orm import Session
@@ -22,6 +23,34 @@ from studyos.core.exceptions import StudyOSError
 from studyos.database.session import SessionLocal
 
 LOGGER = logging.getLogger(__name__)
+
+
+# Pydantic locations can contain arbitrary extra fields and dictionary keys.
+_PUBLIC_FIELDS = {"body", "path", "query", "header", "limit", "before_id",
+                  "attachment_id", "insight_id", "session_id", "problem_id", "mistake_id"}
+for _schema in (ConfirmRequest, ConversationCourseRequest, ConversationInsightStatusRequest,
+                ConversationTurnRequest, EditRequest, ImageInput, InteractionRequest):
+    _PUBLIC_FIELDS.update(_schema.model_fields)
+
+_VALIDATION_HINTS = {
+    "json_invalid": "JSON 格式无效。",
+    "missing": "缺少必填字段。",
+    "extra_forbidden": "包含不支持的字段。",
+    "int_parsing": "请填写整数。",
+    "int_type": "请填写整数。",
+    "string_type": "请填写文本。",
+    "string_too_long": "文本过长。",
+    "string_too_short": "文本过短。",
+    "too_long": "项目数量超过限制。",
+}
+
+
+def _safe_validation_detail(error: dict) -> dict:
+    location = [part if isinstance(part, int) or part in _PUBLIC_FIELDS else "field"
+                for part in error["loc"]]
+    kind = error["type"]
+    return {"loc": location, "type": kind, "msg": _VALIDATION_HINTS.get(kind, "字段值或格式无效。")}
+
 
 def create_app(*, session_factory: Callable[[], Session] = SessionLocal,
                provider=None, token: str | None = None, capabilities=None) -> FastAPI:
@@ -42,6 +71,11 @@ def create_app(*, session_factory: Callable[[], Session] = SessionLocal,
             raise HTTPException(status_code=401, detail="未授权。")
 
     auth = [Depends(require_token)]
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_, error: RequestValidationError):
+        details = [_safe_validation_detail(item) for item in error.errors()]
+        return JSONResponse(status_code=422, content={"detail": details})
 
     @app.exception_handler(StudyOSError)
     async def studyos_error(_, error: StudyOSError):

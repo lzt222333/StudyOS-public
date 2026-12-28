@@ -51,8 +51,10 @@ gradle -PstudyosPreview=true testDebugUnitTest assembleDebug
 
 ```sh
 python -c "from studyos.database.session import engine, init_database; init_database(engine)"
-python -m uvicorn studyos.api.app:load_app --factory --host 127.0.0.1 --port 8000
+python -m uvicorn studyos.api.app:load_app --factory --host 127.0.0.1 --port 8000 --no-access-log
 ```
+
+此命令关闭 Uvicorn 访问日志，避免把路径和查询参数中的学习内容写入日志。已有部署和反向代理需要分别检查访问日志配置。请勿在 URL 中传递令牌。
 
 API 使用 Bearer 令牌。模型配置可选。启用前请确认允许向提供商发送问题、图片和相关上下文。仅在后端设置 STUDYOS_AI_PROVIDER、STUDYOS_AI_MODEL 和对应的 OPENAI_API_KEY 或 DEEPSEEK_API_KEY。支持的图片能力取决于适配器与模型。不要把密钥写入仓库、日志或 Android 客户端。非本机访问需自行配置可信 HTTPS。这个个人工具不提供多用户隔离。
 

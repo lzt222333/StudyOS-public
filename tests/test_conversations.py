@@ -2,13 +2,15 @@
 
 import base64
 import io
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
-from sqlalchemy import inspect, select
+from sqlalchemy import event, inspect, select
 
 from scripts.migrate_conversations import NEW_TABLES, migrate, table_counts
 from studyos.ai.fake_provider import FakeAIProvider
@@ -388,3 +390,65 @@ def test_exclusive_creation_failure_keeps_existing_file(tmp_path):
     with pytest.raises(FileExistsError):
         storage.write(path, b"replacement")
     assert storage.resolve(path).read_bytes() == b"original"
+
+
+def test_simultaneous_retries_after_timeout(session_factory, tmp_path, caplog):
+    course = CourseService(session_factory).create_course("电路基础")
+    client, fake, service = setup(session_factory, tmp_path)
+    key = uuid4().hex
+    question = "synthetic retry question"
+    fake.error = "timeout"
+    assert send(client, question, course_id=course.id, client_message_id=key).status_code == 503
+    conversation, = service.list()
+    assert len(service.messages(conversation.id)[0]) == 1
+    fake.error = None
+    start = Barrier(2, timeout=10)
+
+    def retry():
+        start.wait()
+        return send(client, question, conversation_id=conversation.id, client_message_id=key)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(retry) for _ in range(2)]
+        replies = [future.result() for future in futures]
+    assert all(r.status_code == 200 for r in replies)
+    assert len({r.json()["assistant_message_id"] for r in replies}) == 1
+    assert all(r.json()["conversation_id"] == conversation.id for r in replies)
+    assert len(fake.requests) == 2  # timeout plus one successful call
+    assert [m.role for m in service.messages(conversation.id)[0]] == ["user", "assistant"]
+    assert TOKEN not in caplog.text and question not in caplog.text
+
+
+@pytest.mark.parametrize("same_target", [True, False])
+def test_two_app_instances_racing_on_one_key(session_factory, tmp_path, same_target):
+    course = CourseService(session_factory).create_course("电路基础")
+    apps = [setup(session_factory, tmp_path) for _ in range(2)]
+    targets = [send(client, "same opening", course_id=course.id).json()["conversation_id"]
+               for client, _, _ in apps]
+    assert targets[0] != targets[1]
+    key = uuid4().hex
+    ready = Barrier(2, timeout=10)
+
+    # Both instances must miss the initial lookup before either INSERT.
+    @event.listens_for(session_factory, "before_flush")
+    def synchronize(session, *_):
+        if any(isinstance(row, ConversationMessage) and row.client_message_id == key
+               for row in session.new):
+            ready.wait()
+
+    def submit(index):
+        return send(apps[index][0], "same follow-up", client_message_id=key,
+                    conversation_id=targets[0 if same_target else index])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replies = list(pool.map(submit, range(2)))
+    assert sorted(r.status_code for r in replies) == ([200, 200] if same_target else [200, 400])
+    successful = [r.json() for r in replies if r.status_code == 200]
+    assert len({r["assistant_message_id"] for r in successful}) == 1
+    for index, response in enumerate(replies):
+        if response.status_code == 200:
+            assert response.json()["conversation_id"] == targets[0 if same_target else index]
+    service = apps[0][2]
+    assert sorted(len(service.messages(target)[0]) for target in targets) == [2, 4]
+    calls = sum(len(fake.requests) for _, fake, _ in apps) - 2
+    assert 1 <= calls <= (2 if same_target else 1)

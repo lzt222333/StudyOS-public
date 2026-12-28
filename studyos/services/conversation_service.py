@@ -106,6 +106,13 @@ class ConversationService:
         rows, _ = self.messages(conversation_id, limit=limit)
         return rows
 
+    @staticmethod
+    def _validate_retry(existing: ConversationMessage, conversation_id: int | None, text: str) -> None:
+        if existing.role != "user" or (conversation_id is not None and existing.conversation_id != conversation_id):
+            raise ValidationError("消息标识已属于其他对话。")
+        if existing.content != text.strip():
+            raise ValidationError("消息标识与内容不一致。")
+
     def create_user_message(self, *, conversation_id: int | None, client_message_id: str,
                             text: str, uploads: Sequence[ImageUpload],
                             course_id: int | None = None) -> tuple[Conversation, ConversationMessage]:
@@ -124,10 +131,7 @@ class ConversationService:
                     ConversationMessage.client_message_id == client_message_id
                 ))
                 if existing is not None:
-                    if existing.role != "user" or (conversation_id is not None and existing.conversation_id != conversation_id):
-                        raise ValidationError("消息标识已属于其他对话。")
-                    if existing.content != text.strip():
-                        raise ValidationError("消息标识与内容不一致。")
+                    self._validate_retry(existing, conversation_id, text)
                     return self._require(session, existing.conversation_id), existing
 
                 if conversation_id is None:
@@ -166,8 +170,9 @@ class ConversationService:
                 existing = session.scalar(select(ConversationMessage).where(
                     ConversationMessage.client_message_id == client_message_id
                 ))
-                if existing is None or existing.content != text.strip():
+                if existing is None:
                     raise ValidationError("消息标识冲突。")
+                self._validate_retry(existing, conversation_id, text)
                 return self._require(session, existing.conversation_id), existing
         except Exception:
             for path in written:

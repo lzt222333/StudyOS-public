@@ -2,8 +2,10 @@
 
 import base64
 import io
+from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import inspect, select
@@ -305,3 +307,84 @@ def test_foreign_keys_and_delete_behavior(session_factory, tmp_path):
             ConversationMessage.conversation_id == conversation_id)).all() == []
         assert session.scalars(select(ConversationMessageAttachment)).all() == []
         assert session.scalars(select(ConversationInsight)).all() == []
+
+
+def test_partial_second_image_rolls_back_and_can_retry(session_factory, tmp_path, monkeypatch, caplog):
+    client, fake, _ = setup(session_factory, tmp_path)
+    folder = tmp_path / "attachments" / "conversations"
+    original_open = Path.open
+    attempts = 0
+
+    class InterruptedWriter:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.stream.close()
+
+        def write(self, data):
+            self.stream.write(data[:8])
+            raise OSError("synthetic interrupted write")
+
+    def interrupt_second(path, mode="r", *args, **kwargs):
+        nonlocal attempts
+        stream = original_open(path, mode, *args, **kwargs)
+        if path.parent == folder and mode == "xb":
+            attempts += 1
+            if attempts == 2:
+                return InterruptedWriter(stream)
+        return stream
+
+    monkeypatch.setattr(Path, "open", interrupt_second)
+    images = [picture(), picture()]
+    key = uuid4().hex
+    question = "synthetic board comparison"
+    with pytest.raises(OSError, match="synthetic interrupted write"):
+        send(client, question, client_message_id=key, images=images)
+    assert attempts == 2
+    assert not fake.requests
+    with session_factory() as session:
+        for model in (Conversation, ConversationMessage, ConversationMessageAttachment):
+            assert session.scalar(select(model)) is None
+    assert not list(folder.iterdir())
+    assert send(client, question, client_message_id=key, images=images).status_code == 200
+    assert len(fake.requests) == 1
+    assert len(list(folder.iterdir())) == 2
+    for private in (TOKEN, question, images[0]["data_base64"]):
+        assert private not in caplog.text
+
+
+def test_reject_bad_second_image_before_persistence(session_factory, tmp_path, monkeypatch, caplog):
+    from types import SimpleNamespace
+    from studyos.services import problem_attachment_service as attachments
+
+    client, fake, _ = setup(session_factory, tmp_path)
+    image = picture()
+    raw = base64.b64decode(image["data_base64"])
+    limits = SimpleNamespace(max_image_mb=len(raw) / (1024 * 1024))
+    monkeypatch.setattr(attachments, "load_settings", lambda: SimpleNamespace(attachments=limits))
+    for invalid in (raw + b"x", raw[:8]):
+        bad = dict(image, data_base64=base64.b64encode(invalid).decode())
+        response = send(client, "synthetic limit check", images=[image, bad])
+        assert response.status_code == 400
+        assert bad["data_base64"] not in caplog.text
+    assert not fake.requests
+    assert not (tmp_path / "attachments").exists()
+    with session_factory() as session:
+        for model in (Conversation, ConversationMessage, ConversationMessageAttachment):
+            assert session.scalar(select(model)) is None
+    assert send(client, "valid", images=[image]).status_code == 200
+    assert TOKEN not in caplog.text
+    assert "synthetic limit check" not in caplog.text
+
+
+def test_exclusive_creation_failure_keeps_existing_file(tmp_path):
+    storage = AttachmentStorage(tmp_path)
+    path = storage.new_conversation_path("png")
+    storage.write(path, b"original")
+    with pytest.raises(FileExistsError):
+        storage.write(path, b"replacement")
+    assert storage.resolve(path).read_bytes() == b"original"

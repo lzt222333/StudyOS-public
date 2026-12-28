@@ -1,5 +1,6 @@
 """题目图片的路径、读写与清理。"""
 
+import logging
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
@@ -48,8 +49,18 @@ class AttachmentStorage:
 
         path = self.resolve(relative_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("xb") as file:
-            file.write(data)
+        # Only clean up after exclusive creation succeeds. A collision belongs to someone else.
+        stream = path.open("xb")
+        try:
+            with stream:
+                if stream.write(data) != len(data):
+                    raise OSError("Incomplete attachment write")
+        except Exception:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger(__name__).warning("Incomplete attachment cleanup failed")
+            raise
 
     def delete(self, relative_path: str) -> bool:
         """删除附件文件；返回文件原本是否存在。"""

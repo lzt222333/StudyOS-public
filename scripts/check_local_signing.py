@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from sign_local_trial import ROOT, TRIAL, java_path, tools
+from sign_local_trial import ROOT, TRIAL, tools
 
 
 def check():
@@ -71,8 +71,13 @@ def check():
             signed = out.read_bytes()
             attempt("new external")
             assert out.read_bytes() == signed
-            report = invoke([*signer, "verify", "--print-certs", java_path(out)])
-            assert report.returncode == 0 and expected.encode() in report.stdout
+            # Avoid passing a Unicode filename through the Windows Java launcher.
+            copy = base / "verify.apk"
+            copy.write_bytes(out.read_bytes())
+            assert copy.read_bytes() == signed, "output copy changed"
+            report = invoke([*signer, "verify", "--print-certs", copy.name])
+            assert report.returncode == 0, "published APK verification failed"
+            assert expected.encode() in report.stdout, "published certificate mismatch"
             print("PASS Unicode paths, no overwrite and same verified certificate for version", code)
     assert not base.exists()
     print("PASS disposable directory removed")

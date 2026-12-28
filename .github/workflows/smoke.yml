@@ -2,6 +2,10 @@ name: Manual source smoke
 on:
   workflow_dispatch:
     inputs:
+      windows_sign:
+        description: Windows signing only (no upload)
+        type: boolean
+        default: false
       trial_retry:
         description: Trial retry only (no upload)
         type: boolean
@@ -29,8 +33,27 @@ on:
 permissions:
   contents: read
 jobs:
+  windows-sign:
+    if: inputs.windows_sign
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.12'
+      - name: Check local signing with disposable certificates
+        shell: powershell
+        run: |
+          if ($PSVersionTable.PSVersion.ToString(2) -ne '5.1') { throw "Expected Windows PowerShell 5.1" }
+          Write-Host "Windows PowerShell 5.1"
+          $env:PATH = "$env:JAVA_HOME_21_X64\bin;$env:PATH"
+          python scripts/check_local_signing.py
+          if ($LASTEXITCODE -ne 0) { throw "Signing checks failed" }
   trial-privacy:
-    if: ${{ inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
+    if: ${{ inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry && !inputs.windows_sign }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -43,7 +66,7 @@ jobs:
           export PATH="$JAVA_HOME/bin:$PATH"
           bash scripts/check_android.sh --privacy
   windows-demo:
-    if: ${{ inputs.windows_demo && !inputs.offline_trial && !inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
+    if: ${{ inputs.windows_demo && !inputs.offline_trial && !inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry && !inputs.windows_sign }}
     runs-on: windows-2022
     timeout-minutes: 10
     steps:
@@ -70,7 +93,7 @@ jobs:
           .\.venv\Scripts\python.exe -m scripts.check_demo
 
   smoke:
-    if: ${{ !inputs.windows_demo && !inputs.offline_trial && !inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
+    if: ${{ !inputs.windows_demo && !inputs.offline_trial && !inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry && !inputs.windows_sign }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -90,7 +113,7 @@ jobs:
           PY
 
   trial-upgrade:
-    if: ${{ inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
+    if: ${{ inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry && !inputs.windows_sign }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -150,7 +173,7 @@ jobs:
           fi
 
   trial-drafts:
-    if: inputs.trial_drafts || inputs.trial_retry
+    if: ${{ (inputs.trial_drafts || inputs.trial_retry) && !inputs.windows_sign }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -164,7 +187,7 @@ jobs:
           bash scripts/check_android.sh --privacy
       - *emulator
   android:
-    if: ${{ !inputs.windows_demo && !inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry }}
+    if: ${{ !inputs.windows_demo && !inputs.trial_privacy && !inputs.trial_upgrade && !inputs.trial_drafts && !inputs.trial_retry && !inputs.windows_sign }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read

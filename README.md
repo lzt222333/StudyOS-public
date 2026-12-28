@@ -84,3 +84,21 @@ bash scripts/sign_local_trial.sh "$HOME/trial.p12" 3 "$HOME/trial-3.apk"
 ```
 
 仅使用仓库外的输出包。下次递增两处版本号和输出文件名，核对证书 SHA-256 与首次记录一致，再在同一授权测试设备上覆盖安装。签名不符、密钥丢失或安装失败时停止，保留原安装和资料。本流程不提供数据迁移或正式发布签名。
+
+### 可选的本地试用签名（Windows PowerShell 5.1）
+
+仅供未来首次使用自管密钥的独立试用版。保留已有临时签名安装及资料，新密钥不能覆盖它。使用 Python 3.12、JDK 21、Android SDK 36、Build-Tools 36.0.0 和上文的 Gradle，设置 ANDROID_HOME。将专用单密钥 PKCS12（别名 trial）及其备份保存在仓库外的私有位置，口令单独保管。勿使用正式密钥或上传密钥。首次通过 keytool 独立核对并保存证书 SHA-256，以后沿用该记录。不要把口令写入命令、文件或日志。
+
+在仓库根目录的交互式控制台执行，按提示输入口令。输出须为支持硬链接的本地目录中的新文件。示例中的路径和指纹请替换为自行保管的值。
+
+```powershell
+$key = Join-Path $HOME '试用 签名\trial.p12'
+keytool -list -v -keystore $key -alias trial
+$pin = Read-Host '已核验的证书 SHA-256'
+gradle -p android '-PstudyosPublicTrial=true' '-PtrialVersionCode=3' :app:assembleDebug
+if ($LASTEXITCODE -ne 0) { throw '构建失败' }
+python scripts/sign_local_trial.py 'android\app\build\outputs\apk\debug\app-debug.apk' $key 3 (Join-Path $HOME '试用 3.apk') $pin
+if ($LASTEXITCODE -ne 0) { throw '签名失败' }
+```
+
+下次递增构建参数、签署版本号和输出文件名。工具核验 publictrial 调试包、版本号及签名指纹，不覆盖原文件。指纹不符时停止，不卸载或清数据。手动工作流 Windows signing only 使用一次性密钥和合成 APK，不上传产物。

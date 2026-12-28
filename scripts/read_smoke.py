@@ -107,7 +107,7 @@ def read(question=None):
 
 def send_followup():
     def inspect(nodes):
-        field = visible(nodes, ui.NEXT)
+        field = visible([n for n in nodes if n["class"] == "android.widget.EditText"], ui.NEXT)
         scroll = next((n for n in nodes if n["class"] == "android.widget.ScrollView"), None)
         if not field or not scroll:
             return None
@@ -115,10 +115,12 @@ def send_followup():
         print("Follow-up editor, viewport, send bounds/enabled, reconnect:",
               bounds(field), bounds(scroll), (bounds(send), send["enabled"]) if send else None,
               any(n["content-desc"] == "连接服务器" for n in nodes), flush=True)
+        print("Editor focused/enabled, arrow count:", field["focused"], field["enabled"],
+              sum(n["text"] == "↑" for n in nodes), flush=True)
         return scroll, send
 
     scroll, send = ui.wait_for("follow-up geometry", inspect)
-    if send is None:
+    if send is None or bounds(send)[3] - bounds(send)[1] < 96:
         # Bring the tools below the editor into view without tapping a hidden control.
         _, top, _, bottom = bounds(scroll)
         mid = (top + bottom) // 2
@@ -126,6 +128,7 @@ def send_followup():
         scroll, send = ui.wait_for("after scroll", inspect)
     assert send is not None and send["enabled"] == "true"
     x, y, r, b = bounds(send)
+    assert b - y >= 96  # 48dp minimum height at 320dpi
     assert 0 <= x < r <= 640 and bounds(scroll)[1] <= y < b <= bounds(scroll)[3]
     ui.tap(send)
 

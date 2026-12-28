@@ -21,10 +21,18 @@ def bounds(n):
 
 
 def visible(nodes, value):
-    return next((n for n in nodes if n["text"].split() == value.split() and bounds(n)[3] > bounds(n)[1]), None)
+    return next((n for n in reversed(nodes) if n["text"].split() == value.split() and bounds(n)[3] > bounds(n)[1]), None)
 
 
-def read():
+def verify_followup(api, cid):
+    ui.verify(api, 2, cid, with_image=False)
+    rows = api.get(f"conversations/{cid}/messages").raise_for_status().json()["messages"]
+    attachment, = rows[2]["attachments"]
+    assert attachment["mime_type"] == "image/png"
+    assert api.get(f"conversation-attachments/{attachment['id']}").raise_for_status().content == ui.picture()
+
+
+def read(question=None):
     def frame():
         nodes = ui.wait_for("answer viewport", lambda ns: ns if visible(ns, ui.ANSWER) else None)
         reply = bounds(visible(nodes, ui.ANSWER))
@@ -42,7 +50,7 @@ def read():
         samples = set()
         for step in range(24):
             nodes, reply, top, bottom = frame()
-            if direction == 1 and visible(nodes, "StudyOS") and visible(nodes, ui.FIRST):
+            if direction == 1 and visible(nodes, "StudyOS") and visible(nodes, question or ui.FIRST):
                 assert bounds(visible(nodes, "StudyOS"))[3] <= reply[1]
                 break
             if direction == -1 and any(n["content-desc"] == "发送问题" for n in nodes):
@@ -88,41 +96,38 @@ def exercise(api, url, token):
         course(ui.COURSE, "")
         ui.enter(ui.FIRST)
         editor(ui.FIRST)
-        image = True
-        try:
-            # Keep the tap inside the visible document and away from system bars.
-            ui.pick_download(ui.BOARD, "添加图片", (8, 112, 632, 1320))
-            ui.find("移除 ", True)
-        except TimeoutError:
-            image = False
-            print("Image path incomplete. Starting independent text check.", flush=True)
-            assert api.get("conversations").json() == []
-            restart("")
-            click("课程")
-            click(ui.COURSE)
-            click("继续学习")
-            field = ui.wait_for("course editor", lambda ns: next(
-                (n for n in ns if n["class"] == "android.widget.EditText"), None))
-            if field["text"] != ui.FIRST:
-                editor("")
-                ui.enter(ui.FIRST)
-        editor(ui.FIRST)
+        # DocumentsUI can survive force-stop of its caller. Finish text first.
         assert api.get("conversations").json() == []
         send = ui.find("发送问题")
         x, y, r, b = bounds(send)
         assert 0 <= x < r <= 640 and 0 <= y < b <= 1440
-        print("PASS question retained, image:", image, "send bounds", bounds(send), flush=True)
+        print("PASS text send bounds", bounds(send), flush=True)
         ui.tap(send)
         ui.wait_for("answer received", lambda ns: visible(ns, ui.ANSWER))
-        cid = ui.verify(api, 1, with_image=image)
-        print("PASS manual send, one pair, exact PNG:", image, flush=True)
+        cid = ui.verify(api, 1, with_image=False)
+        print("PASS manual text send, one pair", flush=True)
         read()
         restart("")
         ui.tap(ui.find("继续学习 · " + ui.COURSE, True))
         read()
-        ui.verify(api, 1, cid, with_image=image)
-        print("PASS force-stop, course, same thread, one pair, exact PNG:", image, flush=True)
-        assert image, "Text passed. System image attachment remains unverified."
+        ui.verify(api, 1, cid, with_image=False)
+        print("PASS text force-stop, same course and thread", flush=True)
+        ui.enter(ui.NEXT)
+        editor(ui.NEXT)
+        ui.pick_download(ui.BOARD, "添加图片", (8, 112, 632, 1320))
+        ui.find("移除 ", True)
+        editor(ui.NEXT)
+        ui.verify(api, 1, cid, with_image=False)
+        click("发送问题")
+        ui.wait_for("image answer", lambda ns: visible(ns, ui.ANSWER)
+                    and any(n["content-desc"] == "添加图片" and n["enabled"] == "true" for n in ns))
+        verify_followup(api, cid)
+        read(ui.NEXT)
+        restart("")
+        ui.tap(ui.find("继续学习 · " + ui.COURSE, True))
+        read(ui.NEXT)
+        verify_followup(api, cid)
+        print("PASS image follow-up, exact PNG and restored thread", flush=True)
     finally:
         ui.adb("reverse", "--remove", port)
 

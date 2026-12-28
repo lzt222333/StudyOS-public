@@ -140,6 +140,19 @@ def tap(node):
     shell("input", "tap", (x + right) // 2, (y + bottom) // 2)
 
 
+def picker_target(matches, name):
+    # DocumentsUI can expose a separate preview button before the actual file.
+    names = (name, Path(name).stem)
+    candidates = [n for n in matches if n["enabled"] == "true"
+                  and "preview" not in (n.get("resource-id", "") + n["content-desc"]).lower()
+                  and not n.get("class", "").endswith("ImageButton")]
+    for key in ("text", "content-desc"):
+        exact = [n for n in candidates if n[key] in names]
+        if len(exact) == 1:
+            return exact[0]
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def pick_download(name, action="＋ 添加"):
     tap(find(action))
     stem = Path(name).stem
@@ -150,7 +163,8 @@ def pick_download(name, action="＋ 添加"):
         state.update(visible=len(documents), matching=len(matches),
                      recent=any(n["text"] == "Recent" for n in documents),
                      titles=sum(n.get("resource-id", "").endswith(":id/title") for n in documents))
-        target = next((n for n in matches if n["enabled"] == "true"), None)
+        target = picker_target(matches, name) if action == "添加图片" else next(
+            (n for n in matches if n["enabled"] == "true"), None)
         if target:
             state.update(title=target.get("resource-id", "").endswith(":id/title"),
                          text=stem in target["text"], description=stem in target["content-desc"])

@@ -3,6 +3,7 @@ import io
 import os
 import re
 import subprocess
+import sys
 
 from PIL import Image
 from scripts import mobile_demo, preview_smoke as ui
@@ -14,6 +15,38 @@ mobile_demo.ANSWER = ui.ANSWER = "板书推导（模拟）\n" + "\n".join(
     f"Ток I = U / R = {i} A。代回检查，电压与电流成正比。"
     for i in range(1, 11)) + "\n核对完毕"
 ui.FIRST = "FindCurrent"
+ui.NEXT = "CheckUnits"
+WITH_IMAGE = "--with-image" in sys.argv
+
+
+def text_api(api):
+    course_id = next(c["id"] for c in api.get("courses").json() if c["name"] == ui.COURSE)
+    cid = None
+    for i, question in enumerate((ui.FIRST, ui.NEXT), 1):
+        payload = dict(course_id=course_id, client_message_id=f"text-{i}", text=question)
+        if cid is not None:
+            payload["conversation_id"] = cid
+        api.post("conversations/turns", json=payload).raise_for_status()
+        cid = ui.verify(api, i, cid, with_image=False)
+    verify_text(api, cid)
+
+
+def verify_text(api, cid):
+    ui.verify(api, 2, cid, with_image=False)
+    rows = api.get(f"conversations/{cid}/messages").raise_for_status().json()["messages"]
+    assert not any(row.get("attachments") for row in rows)
+    print("PASS same course thread, two text pairs, no attachments", flush=True)
+
+
+def answer_nodes(nodes):
+    if visible(nodes, ui.ANSWER):
+        return nodes
+    longest = max(nodes, key=lambda n: len(n["text"]), default=None)
+    if longest:
+        print("Waiting for reply: nodes, longest length, bounds, start/end markers",
+              len(nodes), len(longest["text"]), bounds(longest),
+              "板书推导" in longest["text"], "核对完毕" in longest["text"], flush=True)
+
 
 
 def bounds(n):
@@ -34,10 +67,11 @@ def verify_followup(api, cid):
 
 def read(question=None):
     def frame():
-        nodes = ui.wait_for("answer viewport", lambda ns: ns if visible(ns, ui.ANSWER) else None)
+        nodes = ui.wait_for("answer viewport", answer_nodes)
         reply = bounds(visible(nodes, ui.ANSWER))
         scroll = next(n for n in nodes if n["class"] == "android.widget.ScrollView")
         left, top, right, bottom = bounds(scroll)
+        print("Answer bounds and viewport", reply, bounds(scroll), flush=True)
         assert 0 <= left < right <= 640 and 0 <= top < bottom <= 1440
         assert left <= reply[0] < reply[2] <= right
         for n in nodes:
@@ -54,6 +88,8 @@ def read(question=None):
                 assert bounds(visible(nodes, "StudyOS"))[3] <= reply[1]
                 break
             if direction == -1 and any(n["content-desc"] == "发送问题" for n in nodes):
+                field = next(n for n in nodes if n["class"] == "android.widget.EditText")
+                assert reply[3] <= bounds(field)[1] < bottom
                 assert len(samples) >= 2
                 print("PASS answer start, complete text, distinct interior views and editor", len(samples), flush=True)
                 return
@@ -75,8 +111,9 @@ def exercise(api, url, token):
     assert ui.shell("getprop", "ro.build.version.sdk") == "36"
     assert not ui.shell("pm", "list", "packages", ui.PACKAGE)
     assert "Success" in ui.adb("install", "-t", "android/app/build/outputs/apk/debug/app-debug.apk")
-    from scripts.offline_smoke import stage
-    stage(ui.BOARD, ui.picture())
+    if WITH_IMAGE:
+        from scripts.offline_smoke import stage
+        stage(ui.BOARD, ui.picture())
     port = "tcp:" + url.rsplit(":", 1)[1]
     ui.adb("reverse", "--no-rebind", port, port)
     try:
@@ -103,7 +140,7 @@ def exercise(api, url, token):
         assert 0 <= x < r <= 640 and 0 <= y < b <= 1440
         print("PASS text send bounds", bounds(send), flush=True)
         ui.tap(send)
-        ui.wait_for("answer received", lambda ns: visible(ns, ui.ANSWER))
+        ui.wait_for("answer received", answer_nodes)
         cid = ui.verify(api, 1, with_image=False)
         print("PASS manual text send, one pair", flush=True)
         read()
@@ -114,6 +151,13 @@ def exercise(api, url, token):
         print("PASS text force-stop, same course and thread", flush=True)
         ui.enter(ui.NEXT)
         editor(ui.NEXT)
+        if not WITH_IMAGE:
+            ui.verify(api, 1, cid, with_image=False)
+            click("发送问题")
+            ui.wait_for("text follow-up", lambda ns: visible(ns, ui.ANSWER)
+                        and any(n["content-desc"] == "添加图片" and n["enabled"] == "true" for n in ns))
+            verify_text(api, cid)
+            return
         ui.pick_download(ui.BOARD, "添加图片", (8, 112, 632, 1320))
         ui.find("移除 ", True)
         editor(ui.NEXT)
@@ -134,4 +178,13 @@ def exercise(api, url, token):
 
 if __name__ == "__main__":
     ui.exercise = exercise
-    mobile_demo.run(0, ui.control)
+    if "--api-only" in sys.argv and not WITH_IMAGE:
+        import httpx
+        def check(url, token):
+            with httpx.Client(base_url=url + "/api/v1/", trust_env=False,
+                              headers={"Authorization": "Bearer " + token}) as api:
+                text_api(api)
+            return "q"
+        mobile_demo.run(0, check)
+    else:
+        mobile_demo.run(0, ui.control)

@@ -469,3 +469,82 @@ def test_home_recovery_needs_fresh_ownership_after_history_read(session_factory,
     assert client.get(path + "/messages", headers=HEADERS).json()["messages"] == rows
     assert client.get(path, headers=HEADERS).json()["course_id"] == course.id
     assert len(fake.requests) == 1 and len(service.messages(cid)[0]) == 2
+
+
+@pytest.mark.parametrize("change", ["course", "order", "content", "count", "empty", "missing"])
+def test_first_turn_retry_validates_supplied_scope_and_original_images(
+        session_factory, tmp_path, caplog, change):
+    courses = CourseService(session_factory)
+    a = courses.create_course("Synthetic A")
+    b = courses.create_course("Synthetic B")
+    client, fake, service = setup(session_factory, tmp_path)
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), "black").save(buffer, format="PNG")
+    white = picture()
+    black = dict(white, data_base64=base64.b64encode(buffer.getvalue()).decode())
+    key = uuid4().hex
+    original = dict(course_id=a.id, images=[white, black], client_message_id=key)
+    first = send(client, "compare", **original).json()
+    cid = first["conversation_id"]
+    again = send(client, "compare", **original).json()
+    assert again["assistant_message_id"] == first["assistant_message_id"]
+    assert send(client, "compare", client_message_id=key).status_code == 200
+    changed = dict(original)
+    if change == "course":
+        changed["course_id"] = b.id
+    elif change == "missing":
+        next((tmp_path / "attachments" / "conversations").iterdir()).unlink()
+    else:
+        changed["images"] = {"order": [black, white], "content": [white, white],
+                             "count": [white], "empty": []}[change]
+    rejected = send(client, "compare", **changed)
+    assert rejected.status_code == 400
+    assert len(fake.requests) == 1
+    assert len(service.list()) == 1 and service.get(cid).course_id == a.id
+    assert len(service.messages(cid)[0]) == 2
+    for value in (TOKEN, white["data_base64"], black["data_base64"]):
+        assert value not in rejected.text and value not in caplog.text
+
+
+def test_retry_explicit_conversation_survives_course_move(session_factory, tmp_path):
+    client, fake, service = setup(session_factory, tmp_path)
+    courses = CourseService(session_factory)
+    a, b = (courses.create_course(name) for name in ("A", "B"))
+    key = uuid4().hex
+    first = send(client, "opening", course_id=a.id, client_message_id=key).json()
+    cid = first["conversation_id"]
+    service.update_course(cid, b.id)
+    retry = send(client, "opening", conversation_id=cid, course_id=a.id, client_message_id=key)
+    assert retry.json()["assistant_message_id"] == first["assistant_message_id"]
+    assert service.get(cid).course_id == b.id and len(fake.requests) == 1
+
+
+def test_image_retry_after_timeout_uses_original_only(session_factory, tmp_path):
+    client, fake, service = setup(session_factory, tmp_path)
+    key = uuid4().hex
+    original = dict(client_message_id=key, images=[picture()])
+    fake.error = "timeout"
+    assert send(client, "board", **original).status_code == 503
+    chat, = service.list()
+    fake.error = None
+    assert send(client, "board", client_message_id=key, images=[]).status_code == 400
+    assert len(fake.requests) == 1 and len(service.messages(chat.id)[0]) == 1
+    assert send(client, "board", **original).json()["conversation_id"] == chat.id
+    assert len(fake.requests) == 2 and len(service.messages(chat.id)[0]) == 2
+    assert len(list((tmp_path / "attachments" / "conversations").iterdir())) == 1
+
+
+def test_text_first_retry_does_not_use_new_classroom_as_request_scope(session_factory, tmp_path):
+    from studyos.services.classroom_session_service import ClassroomSessionService
+
+    client, fake, service = setup(session_factory, tmp_path)
+    courses = CourseService(session_factory)
+    a, b = (courses.create_course(name) for name in ("Synthetic A", "Synthetic B"))
+    key = uuid4().hex
+    first = send(client, "opening", course_id=a.id, client_message_id=key).json()
+    ClassroomSessionService(session_factory).start_session(b.id)
+    assert send(client, "opening", course_id=b.id, client_message_id=key).status_code == 400
+    for fields in ({}, {"course_id": a.id}):
+        result = send(client, "opening", client_message_id=key, **fields).json()
+        assert result["assistant_message_id"] == first["assistant_message_id"]
+    assert len(fake.requests) == 1 and len(service.list()) == 1

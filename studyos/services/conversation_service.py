@@ -106,21 +106,48 @@ class ConversationService:
         rows, _ = self.messages(conversation_id, limit=limit)
         return rows
 
-    @staticmethod
-    def _validate_retry(existing: ConversationMessage, conversation_id: int | None, text: str) -> None:
+    def _validate_retry(self, existing: ConversationMessage, conversation_id: int | None,
+                        text: str, requested_course: int | None,
+                        images: Sequence[ImageUpload] | None) -> None:
         if existing.role != "user" or (conversation_id is not None and existing.conversation_id != conversation_id):
             raise ValidationError("消息标识已属于其他对话。")
         if existing.content != text.strip():
             raise ValidationError("消息标识与内容不一致。")
 
+        # Only the current assignment is stored. An explicit conversation survives moves.
+        if conversation_id is None and requested_course is not None and (
+                existing.conversation.course_id != requested_course):
+            raise ValidationError("消息标识与课程不一致。")
+
+        # The relationship is ordered by attachment ID, independent of the active visual.
+        originals = existing.attachments
+        if images is not None and len(images) != len(originals):
+            raise ValidationError("消息标识与图片不一致。")
+        for index, original in enumerate(originals):
+            try:
+                path = self.storage.resolve(original.file_path)
+                with path.open("rb") as stream:
+                    if images is None:
+                        if path.stat().st_size != original.file_size:
+                            raise ValidationError("无法核对原图。")
+                    else:
+                        data = images[index].data
+                        if original.file_size != len(data) or stream.read(len(data) + 1) != data:
+                            raise ValidationError("消息标识与图片不一致。")
+            except OSError:
+                raise ValidationError("无法核对原图。") from None
+
     def create_user_message(self, *, conversation_id: int | None, client_message_id: str,
-                            text: str, uploads: Sequence[ImageUpload],
-                            course_id: int | None = None) -> tuple[Conversation, ConversationMessage]:
+                            text: str, uploads: Sequence[ImageUpload] | None,
+                            course_id: int | None = None,
+                            initial_course_id: int | None = None) -> tuple[Conversation, ConversationMessage]:
         """用户消息先独立提交；Provider 出错也不会丢失。"""
         if not client_message_id or len(client_message_id) > 100:
             raise ValidationError("消息标识无效。")
         if not text.strip() and not uploads:
             raise ValidationError("请输入问题或添加图片。")
+        supplied_images = uploads
+        uploads = uploads or ()
         if len(uploads) > 4:
             raise ValidationError("一次最多提供 4 张图片。")
         validated = [validate_image_upload(upload) for upload in uploads]
@@ -131,13 +158,15 @@ class ConversationService:
                     ConversationMessage.client_message_id == client_message_id
                 ))
                 if existing is not None:
-                    self._validate_retry(existing, conversation_id, text)
+                    self._validate_retry(existing, conversation_id, text, course_id, supplied_images)
                     return self._require(session, existing.conversation_id), existing
 
                 if conversation_id is None:
-                    self._check_course(session, course_id)
+                    # Active classroom and inference apply to creation, never to retry identity.
+                    target = initial_course_id if initial_course_id is not None else course_id
+                    self._check_course(session, target)
                     conversation = Conversation(
-                        course_id=course_id, title=conversation_title(text, len(uploads))
+                        course_id=target, title=conversation_title(text, len(uploads))
                     )
                     session.add(conversation)
                     session.flush()
@@ -172,7 +201,7 @@ class ConversationService:
                 ))
                 if existing is None:
                     raise ValidationError("消息标识冲突。")
-                self._validate_retry(existing, conversation_id, text)
+                self._validate_retry(existing, conversation_id, text, course_id, supplied_images)
                 return self._require(session, existing.conversation_id), existing
         except Exception:
             for path in written:

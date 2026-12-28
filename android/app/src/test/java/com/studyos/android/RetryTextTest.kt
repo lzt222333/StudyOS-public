@@ -50,4 +50,16 @@ class RetryTextTest {
         assertEquals(HomeFollow.State.MISMATCH, saved.check(home, listOf(anchor, user.copy(clientId = "other"))))
         assertEquals(HomeFollow.State.MISMATCH, saved.check(home, listOf(anchor, user, reply.copy(replyTo = 2))))
     }
+
+    @Test fun onlyCurrentConnectedPendingFollowCanBeOfferedAndCleared() {
+        val saved = HomeFollow(3, RetryText(UUID.randomUUID().toString(), "pending", 7))
+        assertFalse(HomeFollow.available(true, false) { HomeFollow.read("") })
+        assertFalse(HomeFollow.available(false, false) { error("offline") })
+        assertFalse(HomeFollow.available(true, true) { error("busy") })
+        assertTrue(HomeFollow.available(true, false) { saved })
+        assertFalse(saved.matches(null, saved.retry.client))
+        assertFalse(saved.matches(4, saved.retry.client))
+        assertFalse(saved.matches(3, "other"))
+        assertTrue(saved.matches(3, saved.retry.client))
+    }
 }

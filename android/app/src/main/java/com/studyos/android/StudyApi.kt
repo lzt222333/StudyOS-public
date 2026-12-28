@@ -133,6 +133,21 @@ class StudyApi(private val server: String, private val token: String) {
     fun conversation(id: Int): StudyConversation =
         parseConversation(request("/api/v1/conversations/$id"))
 
+    // Message rows identify a conversation but do not include its current course.
+    internal fun inspectHomeFollow(saved: HomeFollow): Pair<HomeFollow.State, List<StudyMessage>> {
+        fun home(): StudyConversation? {
+            val data = request("/api/v1/conversations/${saved.session}")
+            if (!data.has("course_id") || !data.isNull("course_id")) return null
+            return parseConversation(data).takeIf { it.id == saved.session }
+        }
+        val mismatch = HomeFollow.State.MISMATCH to emptyList<StudyMessage>()
+        home() ?: return mismatch
+        val history = messages(saved.session).messages
+        val current = home() ?: return mismatch
+        val state = saved.check(current, history)
+        return if (state == HomeFollow.State.MISMATCH) mismatch else state to history
+    }
+
     fun courses(): List<StudyCourse> {
         val values = JSONArray(requestText("/api/v1/courses"))
         return (0 until values.length()).map { value ->

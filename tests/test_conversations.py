@@ -452,3 +452,20 @@ def test_two_app_instances_racing_on_one_key(session_factory, tmp_path, same_tar
     assert sorted(len(service.messages(target)[0]) for target in targets) == [2, 4]
     calls = sum(len(fake.requests) for _, fake, _ in apps) - 2
     assert 1 <= calls <= (2 if same_target else 1)
+
+
+def test_home_recovery_needs_fresh_ownership_after_history_read(session_factory, tmp_path):
+    client, fake, service = setup(session_factory, tmp_path)
+    course = CourseService(session_factory).create_course("Synthetic")
+    cid = send(client, "Opening").json()["conversation_id"]
+    path = f"/api/v1/conversations/{cid}"
+    for suffix in ("", "/messages"):
+        assert client.get(path + suffix, headers={"Authorization": "Bearer invalid"}).status_code == 401
+    first = client.get(path, headers=HEADERS).json()
+    assert first["course_id"] is None
+    rows = client.get(path + "/messages", headers=HEADERS).json()["messages"]
+    client.patch(path + "/course", headers=HEADERS, json={"course_id": course.id}).raise_for_status()
+    # The full history still looks like the original home chat after reassignment.
+    assert client.get(path + "/messages", headers=HEADERS).json()["messages"] == rows
+    assert client.get(path, headers=HEADERS).json()["course_id"] == course.id
+    assert len(fake.requests) == 1 and len(service.messages(cid)[0]) == 2

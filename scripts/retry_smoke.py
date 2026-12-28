@@ -7,7 +7,7 @@ import threading
 
 import httpx
 
-from scripts.draft_smoke import click, editor, restart, course, ui
+from scripts.draft_smoke import click, editor, restart, course, switch, ui
 
 
 @contextmanager
@@ -24,7 +24,7 @@ def gateway(url):
             turn = self.path == "/api/v1/conversations/turns"
             if turn:
                 ids.append(json.loads(body)["client_message_id"])
-                if len(ids) in (1, 6, 10):
+                if len(ids) in (1, 6, 10, 14, 16):
                     self.send_error(503)
                     return
             assert self.path.startswith("/api/v1/")
@@ -226,6 +226,55 @@ def check_home(api, ids, client=None):
     print("PASS separate home sessions, original IDs, explicit follow-up, unchanged course", flush=True)
 
 
+def check_clear(api, address, token, ids):
+    def open_chat(question):
+        ui.enter(question)
+        click("发送问题")
+        clean_editor()
+        ui.find("流程演示", True)
+        return snapshot(api)
+
+    before = open_chat("DiscardOpening")
+    ui.enter("DiscardFollow")
+    click("发送问题")
+    pending("DiscardFollow")
+    restart("")
+    click(RESUME)
+    pending("DiscardFollow")
+    click("放弃重试")
+    clean_editor()
+    restart("")
+    no_resume()
+    clean_editor()
+    assert len(ids) == 14 and snapshot(api) == before
+
+    # A second failure must be recoverable, then cleared by a successful switch.
+    before = open_chat("SwitchOpening")
+    ui.enter("SwitchFollow")
+    click("发送问题")
+    pending("SwitchFollow")
+    restart("")
+    ui.find(RESUME)
+
+    def other(url, credential):
+        port = "tcp:" + url.rsplit(":", 1)[1]
+        ui.adb("reverse", "--no-rebind", port, port)
+        try:
+            switch(address, url, credential)
+            no_resume()
+            switch(url, address, token)
+            restart("")
+            clean_editor()
+            no_resume()
+        finally:
+            ui.adb("reverse", "--remove", port)
+        return "q"
+
+    ui.run(0, other)
+    assert len(ids) == 16 and snapshot(api) == before
+    print("PASS discard and A/B/A clear without additional turns", flush=True)
+
+
 def control(url, token):
     with gateway(url) as (address, ids), httpx.Client(base_url=url + "/api/v1/", trust_env=False,
             headers={"Authorization": "Bearer " + token}) as api:
@@ -258,11 +307,12 @@ def control(url, token):
             try:
                 android(api, address, token, ids)
                 check_home(api, ids)
+                check_clear(api, address, token, ids)
             finally:
                 ui.adb("reverse", "--remove", port)
         assert len(set(ids[:5])) == 3
         assert ids[0] == ids[1] and ids[3] == ids[4]
-        print("PASS seven IDs, twelve attempts, seven turns", flush=True)
+        print("PASS retry sequence, attempts:", len(ids), flush=True)
     return "q"
 
 

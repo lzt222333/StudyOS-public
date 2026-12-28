@@ -290,7 +290,7 @@ class MinimalActivity : Activity() {
     }
     private fun renderHomeFooter(footer: LinearLayout) {
         footer.removeAllViews()
-        if (connected && !busy && homeFollow() != null) {
+        if (HomeFollow.available(connected, busy) { homeFollow() }) {
             footer.addView(button("继续上次对话") { resumeHomeFollow() })
         }
         lastCourse()?.let { c -> footer.addView(button("继续学习 · " + c.name + "  ›") { startCourseChat(c) }) }
@@ -741,13 +741,7 @@ class MinimalActivity : Activity() {
     private fun resumeHomeFollow() {
         val saved = homeFollow() ?: return
         captureDraft()
-        work({
-            val api = api()
-            val chat = api.conversation(saved.session)
-            val history = if (chat.id == saved.session && chat.courseId == null)
-                api.messages(saved.session).messages else emptyList()
-            saved.check(chat, history) to history
-        }) { (state, history) ->
+        work({ api().inspectHomeFollow(saved) }) { (state, history) ->
             if (saved != homeFollow()) return@work
             if (state == HomeFollow.State.MISMATCH) {
                 render()
@@ -777,7 +771,7 @@ class MinimalActivity : Activity() {
     }
 
     private fun forgetRetry() {
-        if (chatCourse == null && session != null && homeFollow()?.retry?.client == pendingId)
+        if (chatCourse == null && homeFollow()?.matches(session, pendingId) == true)
             followKey()?.let { config.persist(it, "") }
         currentSlot()?.let { config.persist(it + "_retry", "") }
     }

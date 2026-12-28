@@ -81,6 +81,8 @@ internal data class RetryText(val client: String, val question: String, val last
 internal data class HomeFollow(val session: Int, val retry: RetryText) {
     fun encode() = "$session\n" + retry.encode()
 
+    fun matches(id: Int?, client: String?) = session == id && retry.client == client
+
     enum class State { UNSENT, WAITING, ANSWERED, MISMATCH }
 
     fun check(chat: StudyConversation, history: List<StudyMessage>): State {
@@ -96,6 +98,9 @@ internal data class HomeFollow(val session: Int, val retry: RetryText) {
     }
 
     companion object {
+        fun available(connected: Boolean, busy: Boolean, load: () -> HomeFollow?) =
+            connected && !busy && load() != null
+
         fun read(value: String): HomeFollow? {
             val id = value.substringBefore('\n').toIntOrNull() ?: return null
             val record = value.substringAfter('\n', "")

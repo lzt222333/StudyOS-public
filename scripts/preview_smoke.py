@@ -140,8 +140,8 @@ def tap(node):
     shell("input", "tap", (x + right) // 2, (y + bottom) // 2)
 
 
-def pick_download(name):
-    tap(find("＋ 添加"))
+def pick_download(name, action="＋ 添加"):
+    tap(find(action))
     stem = Path(name).stem
 
     def locate(nodes):

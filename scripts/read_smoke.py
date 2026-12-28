@@ -1,0 +1,113 @@
+"""Disposable API 36 public trial. No screenshots or UI dumps retained."""
+import io
+import os
+import re
+import subprocess
+
+from PIL import Image
+from scripts import mobile_demo, preview_smoke as ui
+from scripts.draft_smoke import click, course, editor, restart
+
+# Also initialized by the spawned demo worker.
+mobile_demo.ANSWER = ui.ANSWER = "板书推导（模拟）\n" + "\n".join(
+    f"第{i}步 Напряжение U = {20*i} В。\n电阻保持 R = 20 Ω，按欧姆定律求电流。\n"
+    f"Ток I = U / R = {i} A。代回检查，电压与电流成正比。"
+    for i in range(1, 11)) + "\n核对完毕"
+ui.FIRST = "FindCurrent"
+
+
+def bounds(n):
+    return tuple(map(int, re.findall(r"-?\d+", n["bounds"])))
+
+
+def visible(nodes, value):
+    return next((n for n in nodes if n["text"].split() == value.split() and bounds(n)[3] > bounds(n)[1]), None)
+
+
+def read():
+    def frame():
+        nodes = ui.wait_for("answer viewport", lambda ns: ns if visible(ns, ui.ANSWER) else None)
+        reply = bounds(visible(nodes, ui.ANSWER))
+        scroll = next(n for n in nodes if n["class"] == "android.widget.ScrollView")
+        left, top, right, bottom = bounds(scroll)
+        assert 0 <= left < right <= 640 and 0 <= top < bottom <= 1440
+        assert left <= reply[0] < reply[2] <= right
+        for n in nodes:
+            if n["class"] == "android.widget.EditText" or n["content-desc"] == "发送问题":
+                assert bounds(n)[1] >= reply[3]
+        return nodes, reply, top, bottom
+
+    # The chat opens at the bottom. Walk back to the speaker, then to the editor.
+    for direction in (1, -1):
+        samples = set()
+        for step in range(24):
+            nodes, reply, top, bottom = frame()
+            if direction == 1 and visible(nodes, "StudyOS") and visible(nodes, ui.FIRST):
+                assert bounds(visible(nodes, "StudyOS"))[3] <= reply[1]
+                break
+            if direction == -1 and any(n["content-desc"] == "发送问题" for n in nodes):
+                assert len(samples) >= 2
+                print("PASS answer start, complete text, distinct interior views and editor", len(samples), flush=True)
+                return
+            if direction == -1 and reply[1] <= top and reply[3] >= bottom:
+                raw = subprocess.check_output(["adb", "-s", "emulator-5554", "exec-out",
+                                               "screencap", "-p"], timeout=20)
+                crop = Image.open(io.BytesIO(raw)).convert("L").crop((100, top+100, 540, bottom-100))
+                assert crop.getextrema()[1] - crop.getextrema()[0] > 50
+                samples.add(crop.resize((32, 48)).tobytes())
+            mid, delta = (top + bottom)//2, direction * (bottom - top)//3
+            ui.shell("input", "swipe", 320, mid-delta, 320, mid+delta, 950)
+        else:
+            raise AssertionError("answer edge not reached")
+
+
+def exercise(api, url, token):
+    assert ui.TRIAL and __debug__ and os.environ.get("GITHUB_ACTIONS") == "true"
+    assert ui.shell("getprop", "ro.kernel.qemu") == "1" or ui.shell("getprop", "ro.boot.qemu") == "1"
+    assert ui.shell("getprop", "ro.build.version.sdk") == "36"
+    assert not ui.shell("pm", "list", "packages", ui.PACKAGE)
+    assert "Success" in ui.adb("install", "-t", "android/app/build/outputs/apk/debug/app-debug.apk")
+    from scripts.offline_smoke import stage
+    stage(ui.BOARD, ui.picture())
+    port = "tcp:" + url.rsplit(":", 1)[1]
+    ui.adb("reverse", "--no-rebind", port, port)
+    try:
+        ui.launch()
+        click("设置")
+        ui.enter(url)
+        ui.enter(token, 1)
+        click("连接")
+        ui.wait_for("connected", lambda ns: any(n["content-desc"] == "发送问题" for n in ns))
+        ui.shell("wm size 640x1440")
+        ui.shell("wm density 320")
+        ui.shell("settings put system font_scale 1.3")
+        assert ui.shell("wm size").endswith("640x1440") and ui.shell("wm density").endswith("320")
+        assert float(ui.shell("settings get system font_scale")) == 1.3
+        print("PASS API 36 640x1440 320dpi 320dp font 1.3 hardware keyboard", flush=True)
+        restart("")
+        course(ui.COURSE, "")
+        ui.enter(ui.FIRST)
+        editor(ui.FIRST)
+        ui.pick_download(ui.BOARD, "添加图片")
+        ui.find("移除 ", True)
+        editor(ui.FIRST)
+        assert api.get("conversations").json() == []
+        send = ui.find("发送问题")
+        x, y, r, b = bounds(send)
+        assert 0 <= x < r <= 640 and 0 <= y < b <= 1440
+        print("PASS picker and question retained, send bounds", bounds(send), flush=True)
+        ui.tap(send)
+        read()
+        cid = ui.verify(api, 1)
+        restart("")
+        ui.tap(ui.find("继续学习 · " + ui.COURSE, True))
+        read()
+        ui.verify(api, 1, cid)
+        print("PASS force-stop, course, same thread, one pair, exact PNG", flush=True)
+    finally:
+        ui.adb("reverse", "--remove", port)
+
+
+if __name__ == "__main__":
+    ui.exercise = exercise
+    mobile_demo.run(0, ui.control)

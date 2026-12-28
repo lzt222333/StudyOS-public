@@ -361,12 +361,14 @@ def test_partial_second_image_rolls_back_and_can_retry(session_factory, tmp_path
 
 def test_reject_bad_second_image_before_persistence(session_factory, tmp_path, monkeypatch, caplog):
     from types import SimpleNamespace
+    from studyos.api import application
     from studyos.services import problem_attachment_service as attachments
 
     client, fake, _ = setup(session_factory, tmp_path)
     image = picture()
     raw = base64.b64decode(image["data_base64"])
     limits = SimpleNamespace(max_image_mb=len(raw) / (1024 * 1024))
+    monkeypatch.setattr(application, "load_settings", lambda: SimpleNamespace(attachments=limits))
     monkeypatch.setattr(attachments, "load_settings", lambda: SimpleNamespace(attachments=limits))
     for invalid in (raw + b"x", raw[:8]):
         bad = dict(image, data_base64=base64.b64encode(invalid).decode())
@@ -548,3 +550,51 @@ def test_text_first_retry_does_not_use_new_classroom_as_request_scope(session_fa
         result = send(client, "opening", client_message_id=key, **fields).json()
         assert result["assistant_message_id"] == first["assistant_message_id"]
     assert len(fake.requests) == 1 and len(service.list()) == 1
+
+
+def test_base64_preflight_before_any_decode(session_factory, tmp_path, monkeypatch, caplog):
+    from types import SimpleNamespace
+    from studyos.api import application
+    from studyos.services import problem_attachment_service as attachments
+
+    client, fake, _ = setup(session_factory, tmp_path)
+    image = picture()
+    encoded = image["data_base64"]
+    size = len(base64.b64decode(encoded))
+    settings = SimpleNamespace(attachments=SimpleNamespace(max_image_mb=size / 2**20))
+    monkeypatch.setattr(attachments, "load_settings", lambda: settings)
+    monkeypatch.setattr(application, "load_settings", lambda: settings)
+    decoded_lengths = []
+
+    def observe(value, *, validate):
+        decoded_lengths.append(len(value))
+        return base64.b64decode(value, validate=validate)
+
+    monkeypatch.setattr(application, "base64", SimpleNamespace(b64decode=observe))
+    oversized = base64.b64encode(b"x" * (size + 3)).decode()
+    bad = dict(image, data_base64=oversized)
+    question = "synthetic preflight"
+    response = send(client, question, images=[image, bad])
+    assert response.status_code == 400 and "超过" in response.json()["detail"]
+    assert decoded_lengths == []
+
+    invalid = "bad!data"
+    response = send(client, question, images=[dict(image, data_base64=invalid)])
+    assert response.status_code == 400 and "编码无效" in response.json()["detail"]
+    # Adjacent byte sizes can use the same number of Base64 characters.
+    settings.attachments.max_image_mb = 4 / 2**20
+    small = base64.b64encode(b"12345").decode()
+    response = send(client, question, images=[dict(image, data_base64=small)])
+    assert response.status_code == 400 and "超过" in response.json()["detail"]
+    assert decoded_lengths == [len(invalid), len(small)]
+    assert not fake.requests and not (tmp_path / "attachments").exists()
+    with session_factory() as session:
+        for model in (Conversation, ConversationMessage, ConversationMessageAttachment):
+            assert session.scalar(select(model)) is None
+    for value in (TOKEN, question, encoded, oversized, invalid, small):
+        assert value not in caplog.text
+
+    settings.attachments.max_image_mb = size / 2**20
+    assert send(client, question, images=[image] * 4).status_code == 200
+    assert len(fake.requests) == 1
+    assert decoded_lengths[-4:] == [len(encoded)] * 4
